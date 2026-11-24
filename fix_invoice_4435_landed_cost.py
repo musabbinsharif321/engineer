@@ -208,7 +208,7 @@ def main():
         cur.execute('''
             UPDATE api_expense
             SET title = 'ক্রয় চালান আনলোডিং চার্জ (চালান #INV-2026-4435)',
-                notes = 'ক্রয় চালান নং: INV-2026-4435 | সাপ্লায়ার: দেলোয়ার এন্ড ব্রাদার্স (কোটালিপাড়া শাখা) | স্থান: প্রধান গুদাম'
+                notes = 'ক্রয় চালান নং: INV-2026-4435 | সাপ্লায়ার: প্রধান সাপ্লায়ার | স্থান: প্রধান গুদাম'
             WHERE id = 61;
         ''')
         print(f"Expense 61 updated (rows affected: {cur.rowcount})")
