@@ -541,31 +541,39 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
         try:
             meta_s = json.loads(s.notes.split('\n')[0])
             s_inv = (s.invoice_no or '').strip()
-            # Cement loading
-            if not s_inv or (s_inv not in covered_cement_loading_invoices and s_inv.upper() not in covered_cement_loading_invoices):
-                if not meta_s.get('isHistoricalLabor'):
-                    c_p = Decimal(str(meta_s.get('cementLoadingPaidAmount') or (meta_s.get('cementLaborCost') if meta_s.get('cementLoadingPaid') else 0) or 0))
-                    extra_sales_cash_out += c_p
-            # Cement unloading
-            if not s_inv or (s_inv not in covered_cement_unloading_invoices and s_inv.upper() not in covered_cement_unloading_invoices):
-                if not meta_s.get('isHistoricalLabor'):
-                    cu_p = Decimal(str(meta_s.get('cementUnloadingPaidAmount') or (meta_s.get('cementUnloadingCost') if meta_s.get('cementUnloadingPaid') else 0) or 0))
-                    extra_sales_cash_out += cu_p
-            # Rod labor loading
-            if not s_inv or (s_inv not in covered_rod_labor_invoices and s_inv.upper() not in covered_rod_labor_invoices):
-                if not meta_s.get('isHistoricalLabor'):
-                    r_p = Decimal(str(meta_s.get('rodLaborPaidAmount') or (meta_s.get('rodLaborCost') if meta_s.get('rodLaborPaid') else 0) or 0))
-                    extra_sales_cash_out += r_p
-            # Rod labor unloading
-            if not s_inv or (s_inv not in covered_rod_unloading_invoices and s_inv.upper() not in covered_rod_unloading_invoices):
-                if not meta_s.get('isHistoricalLabor'):
-                    ru_p = Decimal(str(meta_s.get('rodUnloadingPaidAmount') or (meta_s.get('rodUnloadingCost') if meta_s.get('rodUnloadingPaid') else 0) or 0))
-                    extra_sales_cash_out += ru_p
-            # Sales shipping
-            if not s_inv or (s_inv not in covered_shipping_invoices and s_inv.upper() not in covered_shipping_invoices):
-                if not meta_s.get('isHistoricalShipping'):
-                    sh_p = Decimal(str(meta_s.get('salesShippingPaidAmount') or (meta_s.get('shippingCost') if meta_s.get('salesShippingPaid') else 0) or 0))
-                    extra_sales_cash_out += sh_p
+            # Cement loading (only deduct from cash when shop-payable, not customer-payable)
+            if not bool(meta_s.get('cementLoadingToCustomerLedger', False)):
+                if not s_inv or (s_inv not in covered_cement_loading_invoices and s_inv.upper() not in covered_cement_loading_invoices):
+                    if not meta_s.get('isHistoricalLabor'):
+                        c_p = Decimal(str(meta_s.get('cementLoadingPaidAmount') or (meta_s.get('cementLaborCost') if meta_s.get('cementLoadingPaid') else 0) or 0))
+                        extra_sales_cash_out += c_p
+            # Cement unloading (only deduct from cash when shop-payable)
+            if not bool(meta_s.get('cementUnloadingToCustomerLedger', True)):
+                if not s_inv or (s_inv not in covered_cement_unloading_invoices and s_inv.upper() not in covered_cement_unloading_invoices):
+                    if not meta_s.get('isHistoricalLabor'):
+                        cu_p = Decimal(str(meta_s.get('cementUnloadingPaidAmount') or (meta_s.get('cementUnloadingCost') if meta_s.get('cementUnloadingPaid') else 0) or 0))
+                        extra_sales_cash_out += cu_p
+            # Rod labor loading (only deduct from cash when shop-payable)
+            if not bool(meta_s.get('rodLoadingToCustomerLedger', True)):
+                if not s_inv or (s_inv not in covered_rod_labor_invoices and s_inv.upper() not in covered_rod_labor_invoices):
+                    if not meta_s.get('isHistoricalLabor'):
+                        r_p = Decimal(str(meta_s.get('rodLaborPaidAmount') or (meta_s.get('rodLaborCost') if meta_s.get('rodLaborPaid') else 0) or 0))
+                        extra_sales_cash_out += r_p
+            # Rod labor unloading (only deduct from cash when shop-payable)
+            if not bool(meta_s.get('rodUnloadingToCustomerLedger', True)):
+                if not s_inv or (s_inv not in covered_rod_unloading_invoices and s_inv.upper() not in covered_rod_unloading_invoices):
+                    if not meta_s.get('isHistoricalLabor'):
+                        ru_p = Decimal(str(meta_s.get('rodUnloadingPaidAmount') or (meta_s.get('rodUnloadingCost') if meta_s.get('rodUnloadingPaid') else 0) or 0))
+                        extra_sales_cash_out += ru_p
+            # Sales shipping (only deduct from cash when shop-payable)
+            ship_to_cust = meta_s.get('shippingCostToCustomerLedger')
+            if ship_to_cust is None:
+                ship_to_cust = meta_s.get('shippingToCustomerLedger', True)
+            if not bool(ship_to_cust):
+                if not s_inv or (s_inv not in covered_shipping_invoices and s_inv.upper() not in covered_shipping_invoices):
+                    if not meta_s.get('isHistoricalShipping'):
+                        sh_p = Decimal(str(meta_s.get('salesShippingPaidAmount') or (meta_s.get('shippingCost') if meta_s.get('salesShippingPaid') else 0) or 0))
+                        extra_sales_cash_out += sh_p
         except Exception:
             pass
 
