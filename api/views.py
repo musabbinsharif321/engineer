@@ -54,6 +54,21 @@ class ShopSettingsViewSet(viewsets.ModelViewSet):
             ShopSettings.objects.create()
         return ShopSettings.objects.all()
 
+    @action(detail=False, methods=['post'], url_path='test-sms')
+    def test_sms(self, request):
+        from .sms_utils import send_sms_via_gateway
+        role = get_user_role(request.user)
+        if role not in ['admin', 'developer']:
+            return Response({'detail': 'শুধুমাত্র অ্যাডমিন বা ডেভেলপার টেস্ট SMS পাঠাতে পারবেন।'}, status=status.HTTP_403_FORBIDDEN)
+
+        phone = (request.data.get('phone') or '').strip()
+        message = (request.data.get('message') or 'HTS GHOR ERP থেকে টেস্ট SMS সফলভাবে পাঠানো হয়েছে।').strip()
+        settings_obj = ShopSettings.objects.first() or ShopSettings.objects.create()
+        ok, info = send_sms_via_gateway(settings_obj, phone, message)
+        if ok:
+            return Response({'success': True, 'detail': 'টেস্ট SMS পাঠানো হয়েছে।', 'gateway_response': info})
+        return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
+
 class PartyViewSet(viewsets.ModelViewSet):
     queryset = Party.objects.prefetch_related('sites').order_by('-created_at')
     serializer_class = PartySerializer
@@ -916,6 +931,11 @@ class TransactionViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response({'detail': 'ইনভয়েস সফলভাবে অনুমোদন করা হয়েছে', 'data': serializer.data}, status=status.HTTP_200_OK)
+
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        from .sms_utils import send_invoice_sms_async
+        send_invoice_sms_async(instance)
 
     def perform_destroy(self, instance):
         from .serializers import recalculate_party_balances, recalculate_product_stock_and_cost

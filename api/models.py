@@ -11,6 +11,15 @@ class ShopSettings(models.Model):
     logo_url = models.TextField(blank=True, null=True)
     receipt_footer = models.TextField(blank=True, default='ধন্যবাদ, আবার আসবেন!')
     commission_pin = models.CharField(max_length=100, blank=True, null=True, default='1234')
+    sms_enabled = models.BooleanField(default=False)
+    sms_provider = models.CharField(max_length=50, default='bulksmsbd')
+    sms_api_key = models.CharField(max_length=255, blank=True, null=True)
+    sms_sender_id = models.CharField(max_length=100, blank=True, null=True)
+    sms_custom_url = models.TextField(blank=True, null=True)
+    sms_template = models.TextField(
+        blank=True,
+        default='প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
