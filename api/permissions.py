@@ -34,9 +34,19 @@ class RoleBasedAccessPermission(permissions.BasePermission):
 
         role = get_user_role(request.user)
 
-        # 1. Developer has unrestricted access
+        # 1. Developer (Super Admin) has unrestricted access
         if role == 'developer':
             return True
+
+        # Check Tenant Shop subscription / active lock for non-developer users
+        profile = getattr(request.user, 'profile', None)
+        shop = getattr(profile, 'shop', None) if profile else None
+        if shop and not shop.is_subscription_valid:
+            path = getattr(request, 'path', '') or ''
+            if not (path.startswith('/api/auth/') or (path.startswith('/api/settings/') and request.method in permissions.SAFE_METHODS)):
+                if not shop.is_active:
+                    raise PermissionDenied('আপনার দোকানের অ্যাক্সেস সাময়িকভাবে বন্ধ করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।')
+                raise PermissionDenied('আপনার ফ্রি ট্রায়াল / সাবস্ক্রিপশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে সাবস্ক্রিপশন পেজ থেকে প্ল্যান নবায়ন করুন।')
 
         # 2. Staff is strictly read-only across the entire system
         if role == 'staff':

@@ -15,6 +15,7 @@ from decimal import Decimal
 
 from .permissions import RoleBasedAccessPermission, IsAdminUserOnly, get_user_role
 from .models import (
+    TenantShop,
     ShopSettings,
     Party,
     CustomerSite,
@@ -29,6 +30,7 @@ from .models import (
     UserProfile
 )
 from .serializers import (
+    TenantShopSerializer,
     ShopSettingsSerializer,
     PartySerializer,
     CustomerSiteSerializer,
@@ -43,13 +45,51 @@ from .serializers import (
     UserProfileSerializer
 )
 
-class ShopSettingsViewSet(viewsets.ModelViewSet):
+def get_request_shop(request):
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated:
+        return TenantShop.objects.first()
+    role = get_user_role(user)
+    if role == 'developer':
+        shop_id = None
+        if hasattr(request, 'headers'):
+            shop_id = request.headers.get('X-Shop-Id')
+        if not shop_id and hasattr(request, 'query_params'):
+            shop_id = request.query_params.get('shop_id')
+        if shop_id:
+            target = TenantShop.objects.filter(id=shop_id).first()
+            if target:
+                return target
+    profile = getattr(user, 'profile', None)
+    if profile and profile.shop_id:
+        return profile.shop
+    return TenantShop.objects.first()
+
+
+class TenantScopedMixin:
+    def get_queryset(self):
+        qs = super().get_queryset()
+        shop = get_request_shop(self.request)
+        if shop is not None:
+            return qs.filter(shop=shop)
+        return qs
+
+    def perform_create(self, serializer):
+        shop = get_request_shop(self.request)
+        serializer.save(shop=shop)
+
+
+class ShopSettingsViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = ShopSettings.objects.all()
     serializer_class = ShopSettingsSerializer
     permission_classes = [RoleBasedAccessPermission]
 
     def get_queryset(self):
-        # Ensure at least one default settings object exists
+        shop = get_request_shop(self.request)
+        if shop is not None:
+            if not ShopSettings.objects.filter(shop=shop).exists():
+                ShopSettings.objects.create(shop=shop, business_name=shop.name)
+            return ShopSettings.objects.filter(shop=shop)
         if not ShopSettings.objects.exists():
             ShopSettings.objects.create()
         return ShopSettings.objects.all()
@@ -63,13 +103,18 @@ class ShopSettingsViewSet(viewsets.ModelViewSet):
 
         phone = (request.data.get('phone') or '').strip()
         message = (request.data.get('message') or 'HTS GHOR ERP থেকে টেস্ট SMS সফলভাবে পাঠানো হয়েছে।').strip()
-        settings_obj = ShopSettings.objects.first() or ShopSettings.objects.create()
+        shop = get_request_shop(request)
+        settings_obj = (
+            ShopSettings.objects.filter(shop=shop).first()
+            if shop is not None
+            else ShopSettings.objects.first()
+        ) or ShopSettings.objects.create(shop=shop)
         ok, info = send_sms_via_gateway(settings_obj, phone, message)
         if ok:
             return Response({'success': True, 'detail': 'টেস্ট SMS পাঠানো হয়েছে।', 'gateway_response': info})
         return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
 
-class PartyViewSet(viewsets.ModelViewSet):
+class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Party.objects.prefetch_related('sites').order_by('-created_at')
     serializer_class = PartySerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -632,7 +677,7 @@ class PartyViewSet(viewsets.ModelViewSet):
             'errors': errors
         }, status=status.HTTP_200_OK)
 
-class CustomerSiteViewSet(viewsets.ModelViewSet):
+class CustomerSiteViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = CustomerSite.objects.all().order_by('-created_at')
     serializer_class = CustomerSiteSerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -652,7 +697,7 @@ class CustomerSiteViewSet(viewsets.ModelViewSet):
             )
         return qs
 
-class CategoryViewSet(viewsets.ModelViewSet):
+class CategoryViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Category.objects.all().order_by('name')
     serializer_class = CategorySerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -716,7 +761,7 @@ def apply_product_custom_ordering(qs):
         size_order=size_order
     ).order_by('cat_order', 'category_name', 'sub_order', 'size_order', 'name')
 
-class ProductViewSet(viewsets.ModelViewSet):
+class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Product.objects.select_related('category').all()
     serializer_class = ProductSerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -844,14 +889,14 @@ class ProductViewSet(viewsets.ModelViewSet):
             'errors': errors
         }, status=status.HTTP_200_OK)
 
-class BankViewSet(viewsets.ModelViewSet):
+class BankViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Bank.objects.all().order_by('name')
     serializer_class = BankSerializer
     permission_classes = [RoleBasedAccessPermission]
 
 from .services import recalculate_product_stock_and_cost
 
-class TransactionViewSet(viewsets.ModelViewSet):
+class TransactionViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Transaction.objects.select_related('party').prefetch_related('items', 'items__product').order_by('-created_at')
     serializer_class = TransactionSerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -933,7 +978,8 @@ class TransactionViewSet(viewsets.ModelViewSet):
         return Response({'detail': 'ইনভয়েস সফলভাবে অনুমোদন করা হয়েছে', 'data': serializer.data}, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
-        instance = serializer.save()
+        shop = get_request_shop(self.request)
+        instance = serializer.save(shop=shop)
         from .sms_utils import send_invoice_sms_async
         send_invoice_sms_async(instance)
 
@@ -958,12 +1004,12 @@ class TransactionViewSet(viewsets.ModelViewSet):
             for pid in affected_product_ids:
                 recalculate_product_stock_and_cost(pid)
 
-class ExpenseCategoryViewSet(viewsets.ModelViewSet):
+class ExpenseCategoryViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = ExpenseCategory.objects.all().order_by('name')
     serializer_class = ExpenseCategorySerializer
     permission_classes = [RoleBasedAccessPermission]
 
-class ExpenseViewSet(viewsets.ModelViewSet):
+class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Expense.objects.all().order_by('-date', '-created_at')
     serializer_class = ExpenseSerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -1066,37 +1112,43 @@ class DashboardStatsView(APIView):
     def get(self, request):
         now = timezone.now()
         first_day_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        shop = get_request_shop(request)
 
         # Sales aggregates (excluding pending / unapproved and historical ledger import)
-        sales_qs = Transaction.objects.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
+        tx_base = Transaction.objects.filter(shop=shop) if shop is not None else Transaction.objects.all()
+        party_base = Party.objects.filter(shop=shop) if shop is not None else Party.objects.all()
+        exp_base = Expense.objects.filter(shop=shop) if shop is not None else Expense.objects.all()
+        prod_base = Product.objects.filter(shop=shop) if shop is not None else Product.objects.all()
+
+        sales_qs = tx_base.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
         total_sales = sales_qs.aggregate(total=Sum('total_amount'))['total'] or 0
         sales_paid = sales_qs.aggregate(total=Sum('paid_amount'))['total'] or 0
         # Customer total due should reflect actual Party accounts
-        customer_dues = Party.objects.filter(party_type='customer').aggregate(total=Sum('total_due'))['total'] or 0
-        customer_advances = Party.objects.filter(party_type='customer').aggregate(total=Sum('advance_balance'))['total'] or 0
+        customer_dues = party_base.filter(party_type='customer').aggregate(total=Sum('total_due'))['total'] or 0
+        customer_advances = party_base.filter(party_type='customer').aggregate(total=Sum('advance_balance'))['total'] or 0
         total_dues = customer_dues
         total_advances = customer_advances
         monthly_sales = sales_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
 
         # Purchase aggregates (excluding pending / unapproved)
-        purchases_qs = Transaction.objects.filter(transaction_type='purchase').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+        purchases_qs = tx_base.filter(transaction_type='purchase').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
         total_purchases = purchases_qs.aggregate(total=Sum('total_amount'))['total'] or 0
         purchases_paid = purchases_qs.aggregate(total=Sum('paid_amount'))['total'] or 0
         monthly_purchases = purchases_qs.filter(created_at__gte=first_day_of_month).aggregate(total=Sum('total_amount'))['total'] or 0
 
         # Expense aggregates
-        total_expenses = Expense.objects.aggregate(total=Sum('amount'))['total'] or 0
-        monthly_expenses = Expense.objects.filter(date__gte=first_day_of_month.date()).aggregate(total=Sum('amount'))['total'] or 0
+        total_expenses = exp_base.aggregate(total=Sum('amount'))['total'] or 0
+        monthly_expenses = exp_base.filter(date__gte=first_day_of_month.date()).aggregate(total=Sum('amount'))['total'] or 0
 
         # Cash & Bank Balance (Unified real calculation)
         from .serializers import get_available_balances
-        cash_balance, bank_balance = get_available_balances()
+        cash_balance, bank_balance = get_available_balances(shop=shop)
         total_cash = float(cash_balance)
         total_bank = float(bank_balance)
 
         # Inventory Low Stock
-        low_stock_count = Product.objects.filter(stock__lte=F('min_stock')).count()
-        total_products_count = Product.objects.count()
+        low_stock_count = prod_base.filter(stock__lte=F('min_stock')).count()
+        total_products_count = prod_base.count()
 
         # Last 7 Days Sales & Purchase Trend
         weekly_data = []
@@ -1106,12 +1158,12 @@ class DashboardStatsView(APIView):
             day_date = today - timedelta(days=i)
             day_name = bn_days[day_date.weekday()]
             
-            day_sales = Transaction.objects.filter(
+            day_sales = tx_base.filter(
                 transaction_type='sale',
                 created_at__date=day_date
             ).exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).aggregate(total=Sum('total_amount'))['total'] or 0
 
-            day_purchases = Transaction.objects.filter(
+            day_purchases = tx_base.filter(
                 transaction_type='purchase',
                 created_at__date=day_date
             ).exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).aggregate(total=Sum('total_amount'))['total'] or 0
@@ -1123,7 +1175,7 @@ class DashboardStatsView(APIView):
             })
 
         # Recent Transactions
-        recent_txs = Transaction.objects.select_related('party').prefetch_related('items', 'items__product').order_by('-created_at')[:10]
+        recent_txs = tx_base.select_related('party').prefetch_related('items', 'items__product').order_by('-created_at')[:10]
         recent_tx_serializer = TransactionSerializer(recent_txs, many=True)
 
         return Response({
@@ -1143,7 +1195,7 @@ class DashboardStatsView(APIView):
             'recentTransactions': recent_tx_serializer.data,
         })
 
-class HawlatViewSet(viewsets.ModelViewSet):
+class HawlatViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Hawlat.objects.all().order_by('-created_at')
     serializer_class = HawlatSerializer
     permission_classes = [RoleBasedAccessPermission]
@@ -1287,6 +1339,19 @@ class UserManagementViewSet(viewsets.ModelViewSet):
     serializer_class = UserSerializer
     permission_classes = [IsAdminUserOnly]
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        role = get_user_role(self.request.user)
+        if role == 'developer':
+            shop_id = self.request.query_params.get('shop_id')
+            if shop_id:
+                return qs.filter(profile__shop_id=shop_id)
+            return qs
+        shop = get_request_shop(self.request)
+        if shop is not None:
+            return qs.filter(profile__shop=shop)
+        return qs
+
     def create(self, request, *args, **kwargs):
         email = request.data.get('email', '').strip().lower()
         username = request.data.get('username', '').strip()
@@ -1340,7 +1405,10 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             user.is_superuser = False
         user.save()
 
+        shop = get_request_shop(request)
         profile, _ = UserProfile.objects.get_or_create(user=user)
+        if shop is not None:
+            profile.shop = shop
         profile.role = role
         profile.full_name = full_name
         profile.phone = phone
@@ -1415,6 +1483,239 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             return Response({'detail': 'আপনি নিজের এডমিন একাউন্ট ডিলিট করতে পারবেন না।'}, status=status.HTTP_400_BAD_REQUEST)
         user.delete()
         return Response({'detail': 'ব্যবহারকারী সফলভাবে মুছে ফেলা হয়েছে।'}, status=status.HTTP_204_NO_CONTENT)
+
+
+class RegisterShopView(APIView):
+    """
+    Public self-registration endpoint: creates an isolated TenantShop with a 7-day free trial,
+    default ShopSettings, and an Admin user account for the client.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    @transaction.atomic
+    def post(self, request):
+        business_name = str(request.data.get('business_name') or '').strip()
+        owner_name = str(request.data.get('owner_name') or '').strip()
+        phone = str(request.data.get('phone') or '').strip()
+        email = str(request.data.get('email') or '').strip().lower()
+        password = str(request.data.get('password') or '').strip()
+
+        if not business_name or not owner_name or not email or not password:
+            return Response(
+                {'detail': 'দোকানের নাম, আপনার নাম, ইমেইল এবং পাসওয়ার্ড প্রদান করা আবশ্যক।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if len(password) < 6:
+            return Response(
+                {'detail': 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if User.objects.filter(email__iexact=email).exists():
+            return Response(
+                {'detail': f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        base_username = email.split('@')[0].replace('.', '_').replace('-', '_')
+        username = base_username
+        counter = 1
+        while User.objects.filter(username__iexact=username).exists():
+            username = f"{base_username}_{counter}"
+            counter += 1
+
+        trial_days = int(request.data.get('trial_days') or 7)
+        shop = TenantShop.objects.create(
+            name=business_name,
+            owner_name=owner_name,
+            owner_phone=phone,
+            owner_email=email,
+            plan_type='trial',
+            is_active=True,
+            trial_ends_at=timezone.now() + timedelta(days=trial_days),
+        )
+        ShopSettings.objects.create(
+            shop=shop,
+            business_name=business_name,
+            phone=phone or '01700000000',
+            email=email,
+        )
+
+        user = User.objects.create_user(
+            username=username,
+            email=email,
+            password=password,
+            first_name=owner_name,
+        )
+        user.is_staff = True
+        user.is_superuser = False
+        user.save()
+
+        profile, _ = UserProfile.objects.get_or_create(user=user)
+        profile.shop = shop
+        profile.role = 'admin'
+        profile.full_name = owner_name
+        profile.phone = phone
+        profile.is_active = True
+        profile.save()
+        token, _ = Token.objects.get_or_create(user=user)
+        return Response({
+            'token': token.key,
+            'user': UserSerializer(user).data,
+            'message': f'অভিনন্দন! আপনার দোকান "{business_name}" তৈরি হয়েছে ({trial_days} দিনের ফ্রি ট্রায়াল চালু)।',
+        }, status=status.HTTP_201_CREATED)
+
+
+class IsSuperAdminDeveloper(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and get_user_role(request.user) == 'developer'
+        )
+
+
+class TenantShopViewSet(viewsets.ModelViewSet):
+    """
+    Super Admin (Developer) Master Panel API to view all client shops,
+    create new shops with an owner user, toggle active/lock, and manage trial/subscription plans.
+    """
+    queryset = TenantShop.objects.all().order_by('-created_at')
+    serializer_class = TenantShopSerializer
+    permission_classes = [IsSuperAdminDeveloper]
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        name = str(request.data.get('name') or '').strip()
+        owner_name = str(request.data.get('owner_name') or '').strip()
+        owner_phone = str(request.data.get('owner_phone') or '').strip()
+        owner_email = str(request.data.get('owner_email') or '').strip().lower()
+        password = str(request.data.get('password') or '').strip()
+        plan_type = str(request.data.get('plan_type') or 'trial').strip()
+        trial_days = int(request.data.get('trial_days') or 7)
+
+        if not name:
+            return Response({'detail': 'দোকানের নাম দিন।'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if owner_email and User.objects.filter(email__iexact=owner_email).exists():
+            return Response({'detail': f"'{owner_email}' ইমেইলটি ইতিমধ্যে ব্যবহৃত হয়েছে।"}, status=status.HTTP_400_BAD_REQUEST)
+
+        now = timezone.now()
+        trial_end = (now + timedelta(days=trial_days)) if plan_type == 'trial' else None
+        sub_end = None
+        if plan_type == 'monthly':
+            sub_end = now + timedelta(days=30)
+        elif plan_type == 'yearly':
+            sub_end = now + timedelta(days=365)
+
+        shop = TenantShop.objects.create(
+            name=name,
+            owner_name=owner_name,
+            owner_phone=owner_phone,
+            owner_email=owner_email,
+            plan_type=plan_type,
+            is_active=True,
+            trial_ends_at=trial_end,
+            subscription_ends_at=sub_end,
+        )
+        ShopSettings.objects.create(
+            shop=shop,
+            business_name=name,
+            phone=owner_phone or '01700000000',
+            email=owner_email or 'info@htsghor.com',
+        )
+
+        if owner_email and password:
+            base_username = owner_email.split('@')[0].replace('.', '_').replace('-', '_')
+            username = base_username
+            counter = 1
+            while User.objects.filter(username__iexact=username).exists():
+                username = f"{base_username}_{counter}"
+                counter += 1
+            user = User.objects.create_user(
+                username=username,
+                email=owner_email,
+                password=password,
+                first_name=owner_name or name,
+            )
+            user.is_staff = True
+            user.save()
+            profile, _ = UserProfile.objects.get_or_create(user=user)
+            profile.shop = shop
+            profile.role = 'admin'
+            profile.full_name = owner_name or name
+            profile.phone = owner_phone
+            profile.is_active = True
+            profile.save()
+
+        return Response(TenantShopSerializer(shop).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        shop = self.get_object()
+        extend_days = request.data.get('extend_days')
+        plan_type = request.data.get('plan_type')
+        is_active = request.data.get('is_active')
+
+        if is_active is not None:
+            shop.is_active = bool(is_active) if not isinstance(is_active, str) else is_active.lower() in ('true', '1', 'yes')
+
+        if plan_type in ('trial', 'monthly', 'yearly', 'lifetime'):
+            shop.plan_type = plan_type
+            now = timezone.now()
+            if plan_type == 'monthly' and not extend_days:
+                shop.subscription_ends_at = now + timedelta(days=30)
+            elif plan_type == 'yearly' and not extend_days:
+                shop.subscription_ends_at = now + timedelta(days=365)
+            elif plan_type == 'trial' and not extend_days:
+                shop.trial_ends_at = now + timedelta(days=7)
+
+        if extend_days is not None:
+            days = int(extend_days)
+            now = timezone.now()
+            if shop.plan_type == 'trial':
+                base = shop.trial_ends_at if shop.trial_ends_at else now
+                if days > 0 and base < now:
+                    base = now
+                shop.trial_ends_at = base + timedelta(days=days)
+            else:
+                base = shop.subscription_ends_at if shop.subscription_ends_at else now
+                if days > 0 and base < now:
+                    base = now
+                shop.subscription_ends_at = base + timedelta(days=days)
+
+        set_days = request.data.get('set_days')
+        if set_days is not None:
+            days = int(set_days)
+            target_dt = timezone.now() + timedelta(days=days)
+            if shop.plan_type == 'trial':
+                shop.trial_ends_at = target_dt
+            else:
+                shop.subscription_ends_at = target_dt
+
+        expiry_date = request.data.get('expiry_date')
+        if expiry_date:
+            from datetime import datetime
+            parsed_dt = None
+            try:
+                parsed_dt = datetime.fromisoformat(str(expiry_date).replace('Z', '+00:00'))
+                if timezone.is_naive(parsed_dt):
+                    parsed_dt = timezone.make_aware(parsed_dt)
+                parsed_dt = parsed_dt.replace(hour=23, minute=59, second=59)
+            except Exception:
+                parsed_dt = None
+            if parsed_dt is not None:
+                if shop.plan_type == 'trial':
+                    shop.trial_ends_at = parsed_dt
+                else:
+                    shop.subscription_ends_at = parsed_dt
+
+        if 'notes' in request.data:
+            shop.notes = str(request.data.get('notes') or '')
+
+        if 'name' in request.data and str(request.data['name']).strip():
+            shop.name = str(request.data['name']).strip()
+
+        shop.save()
+        return Response(TenantShopSerializer(shop).data, status=status.HTTP_200_OK)
 
 
 class BackupTriggerView(APIView):

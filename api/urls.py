@@ -15,6 +15,8 @@ from .views import (
     LoginView,
     MeView,
     LogoutView,
+    RegisterShopView,
+    TenantShopViewSet,
     UserManagementViewSet,
     BackupTriggerView,
     BackupStatusView
@@ -32,9 +34,11 @@ router.register(r'expense-categories', ExpenseCategoryViewSet, basename='expense
 router.register(r'expenses', ExpenseViewSet, basename='expense')
 router.register(r'hawlats', HawlatViewSet, basename='hawlat')
 router.register(r'auth/users', UserManagementViewSet, basename='auth-users')
+router.register(r'admin/shops', TenantShopViewSet, basename='admin-shops')
 
 urlpatterns = [
     path('auth/login/', LoginView.as_view(), name='auth-login'),
+    path('auth/register-shop/', RegisterShopView.as_view(), name='auth-register-shop'),
     path('auth/me/', MeView.as_view(), name='auth-me'),
     path('auth/logout/', LogoutView.as_view(), name='auth-logout'),
     path('dashboard/stats/', DashboardStatsView.as_view(), name='dashboard-stats'),

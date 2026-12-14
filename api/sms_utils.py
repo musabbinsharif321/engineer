@@ -43,14 +43,20 @@ def send_sms_via_gateway(settings: ShopSettings, phone: str, message: str) -> tu
                 'api_key': api_key,
                 'type': 'text',
                 'number': normalized,
-                'senderid': sender_id or '8809617613541',
+                'senderid': sender_id,
                 'message': message,
             })
-            url = f'http://bulksmsbd.net/api/smsapi?{params}'
-            req = urllib.request.Request(url, method='GET')
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            url = f'https://bulksmsbd.net/api/smsapi?{params}'
+            req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 body = resp.read().decode('utf-8', errors='ignore')
-                return True, body[:200]
+                try:
+                    data = json.loads(body)
+                    if str(data.get('response_code')) == '202':
+                        return True, data.get('success_message') or body[:200]
+                    return False, data.get('error_message') or body[:200]
+                except Exception:
+                    return True, body[:200]
 
         elif provider == 'greenweb':
             params = urllib.parse.urlencode({
@@ -175,7 +181,11 @@ def send_invoice_sms_async(transaction) -> None:
         if transaction.notes and 'isHistoricalLedger' in transaction.notes:
             return
 
-        settings = ShopSettings.objects.first()
+        settings = (
+            ShopSettings.objects.filter(shop=transaction.shop).first()
+            if getattr(transaction, 'shop_id', None)
+            else ShopSettings.objects.first()
+        )
         if not settings or not settings.sms_enabled:
             return
 

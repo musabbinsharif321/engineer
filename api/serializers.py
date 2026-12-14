@@ -1,6 +1,7 @@
 from decimal import Decimal
 from rest_framework import serializers
 from .models import (
+    TenantShop,
     ShopSettings,
     Party,
     CustomerSite,
@@ -13,6 +14,28 @@ from .models import (
     Expense,
     Hawlat
 )
+
+class TenantShopSerializer(serializers.ModelSerializer):
+    is_subscription_valid = serializers.BooleanField(read_only=True)
+    days_remaining = serializers.IntegerField(read_only=True)
+    users_count = serializers.SerializerMethodField()
+    transactions_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TenantShop
+        fields = [
+            'id', 'name', 'owner_name', 'owner_phone', 'owner_email',
+            'plan_type', 'is_active', 'trial_ends_at', 'subscription_ends_at',
+            'is_subscription_valid', 'days_remaining', 'notes',
+            'users_count', 'transactions_count', 'created_at', 'updated_at',
+        ]
+
+    def get_users_count(self, obj):
+        return obj.users.count()
+
+    def get_transactions_count(self, obj):
+        return obj.transactions.count()
+
 
 class ShopSettingsSerializer(serializers.ModelSerializer):
     class Meta:
@@ -389,7 +412,7 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
     return new_prod
 
 
-def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
+def get_available_balances(exclude_tx_id=None, exclude_expense_id=None, shop=None):
     from django.db.models import Sum
     from .models import Transaction, Expense, Bank
 
@@ -399,6 +422,14 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None):
     p_in_qs = Transaction.objects.filter(transaction_type__in=['payment_in', 'loan_in']).exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
     p_out_qs = Transaction.objects.filter(transaction_type='payment_out').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
     exp_qs = Expense.objects.all()
+
+    if shop is not None:
+        sales_qs = sales_qs.filter(shop=shop)
+        purchases_qs = purchases_qs.filter(shop=shop)
+        sale_returns_qs = sale_returns_qs.filter(shop=shop)
+        p_in_qs = p_in_qs.filter(shop=shop)
+        p_out_qs = p_out_qs.filter(shop=shop)
+        exp_qs = exp_qs.filter(shop=shop)
 
     if exclude_tx_id:
         sales_qs = sales_qs.exclude(id=exclude_tx_id)
@@ -673,7 +704,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         # Enforce balance check on money outflows (purchase, payment_out, or sale_return) only when active/approved
         if tx_type in ['purchase', 'payment_out', 'sale_return'] and curr_status not in ['pending', 'draft', 'cancelled', 'rejected']:
             exclude_id = self.instance.id if self.instance else None
-            cash_bal, bank_bal = get_available_balances(exclude_tx_id=exclude_id)
+            req = self.context.get('request') if hasattr(self, 'context') else None
+            shop_ctx = getattr(getattr(getattr(req, 'user', None), 'profile', None), 'shop', None) or getattr(self.instance, 'shop', None)
+            cash_bal, bank_bal = get_available_balances(exclude_tx_id=exclude_id, shop=shop_ctx)
             
             notes_val = attrs.get('notes') or (self.instance.notes if self.instance else '')
             meta = {}
@@ -780,7 +813,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         if not validated_data.get('invoice_no'):
             from django.utils import timezone
             year = timezone.now().year
-            last_id = Transaction.objects.order_by('-id').first()
+            shop_obj = validated_data.get('shop')
+            qs = Transaction.objects.filter(shop=shop_obj) if shop_obj else Transaction.objects.all()
+            last_id = qs.order_by('-id').first()
             next_id = (last_id.id + 1) if last_id else 1
             validated_data['invoice_no'] = f"INV-{year}-{next_id:04d}"
 
@@ -976,7 +1011,9 @@ class ExpenseSerializer(serializers.ModelSerializer):
             )
             if not is_adjustment:
                 exclude_id = self.instance.id if self.instance else None
-                cash_bal, bank_bal = get_available_balances(exclude_expense_id=exclude_id)
+                req = self.context.get('request') if hasattr(self, 'context') else None
+                shop_ctx = getattr(getattr(getattr(req, 'user', None), 'profile', None), 'shop', None) or getattr(self.instance, 'shop', None)
+                cash_bal, bank_bal = get_available_balances(exclude_expense_id=exclude_id, shop=shop_ctx)
                 is_bank = any(b in pay_method for b in ['bank', 'cheque', 'mobile', 'bkash'])
                 if is_bank:
                     target_bank = attrs.get('bank_account') or (self.instance.bank_account if self.instance else None)
@@ -999,8 +1036,9 @@ class ExpenseSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         cat_name = validated_data.get('category_name')
+        shop_obj = validated_data.get('shop')
         if cat_name and not validated_data.get('category'):
-            cat, _ = ExpenseCategory.objects.get_or_create(name=cat_name.strip())
+            cat, _ = ExpenseCategory.objects.get_or_create(shop=shop_obj, name=cat_name.strip())
             validated_data['category'] = cat
         if not validated_data.get('title') and cat_name:
             validated_data['title'] = cat_name
@@ -1008,8 +1046,9 @@ class ExpenseSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         cat_name = validated_data.get('category_name')
+        shop_obj = validated_data.get('shop') or instance.shop
         if cat_name and not validated_data.get('category'):
-            cat, _ = ExpenseCategory.objects.get_or_create(name=cat_name.strip())
+            cat, _ = ExpenseCategory.objects.get_or_create(shop=shop_obj, name=cat_name.strip())
             validated_data['category'] = cat
         if not validated_data.get('title') and cat_name:
             validated_data['title'] = cat_name
@@ -1043,10 +1082,11 @@ class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.SerializerMethodField()
     phone = serializers.SerializerMethodField()
     avatar = serializers.SerializerMethodField()
+    shop = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ['id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'is_superuser', 'profile', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'date_joined']
+        fields = ['id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'is_superuser', 'profile', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'shop', 'date_joined']
 
     def get_role(self, obj):
         if hasattr(obj, 'profile') and obj.profile and obj.profile.role:
@@ -1054,6 +1094,22 @@ class UserSerializer(serializers.ModelSerializer):
         if obj.is_superuser:
             return 'developer'
         return 'staff'
+
+    def get_shop(self, obj):
+        profile = getattr(obj, 'profile', None)
+        shop = getattr(profile, 'shop', None) if profile else None
+        if not shop:
+            return None
+        return {
+            'id': shop.id,
+            'name': shop.name,
+            'plan_type': shop.plan_type,
+            'is_active': shop.is_active,
+            'trial_ends_at': shop.trial_ends_at,
+            'subscription_ends_at': shop.subscription_ends_at,
+            'is_subscription_valid': shop.is_subscription_valid,
+            'days_remaining': shop.days_remaining,
+        }
 
     def get_role_display(self, obj):
         if hasattr(obj, 'profile') and obj.profile:

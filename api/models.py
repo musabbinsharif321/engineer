@@ -1,8 +1,66 @@
 from django.db import models
 from django.utils import timezone
+from datetime import timedelta
+
+
+class TenantShop(models.Model):
+    PLAN_CHOICES = [
+        ('trial', 'ফ্রি ট্রায়াল (Free Trial)'),
+        ('monthly', 'মাসিক (Monthly)'),
+        ('yearly', 'বাৎসরিক (Yearly)'),
+        ('lifetime', 'লাইফটাইম (Lifetime)'),
+    ]
+
+    name = models.CharField(max_length=255)
+    owner_name = models.CharField(max_length=255, blank=True, null=True)
+    owner_phone = models.CharField(max_length=50, blank=True, null=True)
+    owner_email = models.EmailField(blank=True, null=True)
+    plan_type = models.CharField(max_length=20, choices=PLAN_CHOICES, default='trial')
+    is_active = models.BooleanField(default=True)
+    trial_ends_at = models.DateTimeField(blank=True, null=True)
+    subscription_ends_at = models.DateTimeField(blank=True, null=True)
+    notes = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        if not self.pk and self.plan_type == 'trial' and not self.trial_ends_at:
+            self.trial_ends_at = timezone.now() + timedelta(days=7)
+        super().save(*args, **kwargs)
+
+    @property
+    def is_subscription_valid(self) -> bool:
+        if not self.is_active:
+            return False
+        if self.plan_type == 'lifetime':
+            return True
+        now = timezone.now()
+        if self.subscription_ends_at and now <= self.subscription_ends_at:
+            return True
+        if self.plan_type == 'trial' and self.trial_ends_at and now <= self.trial_ends_at:
+            return True
+        return False
+
+    @property
+    def days_remaining(self) -> int:
+        if not self.is_active:
+            return 0
+        if self.plan_type == 'lifetime':
+            return 9999
+        now = timezone.now()
+        target = self.subscription_ends_at if (self.subscription_ends_at and self.plan_type != 'trial') else self.trial_ends_at
+        if not target:
+            return 0
+        diff = (target - now).total_seconds()
+        return max(0, int((diff + 86399) // 86400))
+
+    def __str__(self):
+        return f"{self.name} ({self.plan_type})"
+
 
 class ShopSettings(models.Model):
-    business_name = models.CharField(max_length=255, default='Dokan ERP')
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='settings')
+    business_name = models.CharField(max_length=255, default='HTS GHOR')
     phone = models.CharField(max_length=50, default='01700000000')
     email = models.EmailField(blank=True, null=True, default='info@dokan.com')
     address = models.TextField(blank=True, default='Dhaka, Bangladesh')
@@ -38,6 +96,7 @@ class Party(models.Model):
     ]
 
     party_type = models.CharField(max_length=20, choices=PARTY_TYPES, default='customer')
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='parties')
     name = models.CharField(max_length=255)
     business_name = models.CharField(max_length=255, blank=True, null=True)
     customer_type = models.CharField(max_length=100, default='খুচরা গ্রাহক')
@@ -72,6 +131,7 @@ class Party(models.Model):
         return f"{self.name} ({self.phone})"
 
 class CustomerSite(models.Model):
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='customer_sites')
     customer = models.ForeignKey(Party, on_delete=models.CASCADE, related_name='sites')
     name = models.CharField(max_length=255)
     address = models.TextField(blank=True, default='')
@@ -88,7 +148,8 @@ class CustomerSite(models.Model):
         return f"{self.customer.name} - {self.name}"
 
 class Category(models.Model):
-    name = models.CharField(max_length=100, unique=True)
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='categories')
+    name = models.CharField(max_length=100, db_index=True)
     description = models.TextField(blank=True, null=True)
 
     class Meta:
@@ -98,6 +159,7 @@ class Category(models.Model):
         return self.name
 
 class Product(models.Model):
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='products')
     name = models.CharField(max_length=255, db_index=True)
     sku = models.CharField(max_length=100, blank=True, null=True, db_index=True)
     category = models.ForeignKey(Category, on_delete=models.SET_NULL, null=True, blank=True, related_name='products')
@@ -119,7 +181,7 @@ class Product(models.Model):
         if not self.pk and (self.opening_stock is None or self.opening_stock == 0) and self.stock:
             self.opening_stock = self.stock
         if self.category_name and not self.category:
-            cat_obj, _ = Category.objects.get_or_create(name=self.category_name.strip())
+            cat_obj, _ = Category.objects.get_or_create(shop=self.shop, name=self.category_name.strip())
             self.category = cat_obj
         elif self.category and not self.category_name:
             self.category_name = self.category.name
@@ -129,6 +191,7 @@ class Product(models.Model):
         return f"{self.name} (Stock: {self.stock})"
 
 class Bank(models.Model):
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='banks')
     name = models.CharField(max_length=255)
     bank_name = models.CharField(max_length=255, blank=True, null=True)
     account_number = models.CharField(max_length=100, blank=True, null=True)
@@ -163,7 +226,8 @@ class Transaction(models.Model):
         ('bounced', 'Bounced'),
     ]
 
-    invoice_no = models.CharField(max_length=100, unique=True, blank=True, null=True, db_index=True)
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='transactions')
+    invoice_no = models.CharField(max_length=100, blank=True, null=True, db_index=True)
     party = models.ForeignKey(Party, on_delete=models.SET_NULL, null=True, blank=True, related_name='transactions')
     party_name = models.CharField(max_length=255, blank=True, null=True)
     party_phone = models.CharField(max_length=50, blank=True, null=True)
@@ -192,7 +256,8 @@ class Transaction(models.Model):
     def save(self, *args, **kwargs):
         if not self.invoice_no:
             year = timezone.now().year
-            last_id = Transaction.objects.order_by('-id').first()
+            qs = Transaction.objects.filter(shop=self.shop) if self.shop_id else Transaction.objects.all()
+            last_id = qs.order_by('-id').first()
             next_id = (last_id.id + 1) if last_id else 1
             self.invoice_no = f"INV-{year}-{next_id:04d}"
         if self.party and not self.party_name:
@@ -216,7 +281,8 @@ class TransactionItem(models.Model):
         return f"{self.product_name} x {self.quantity}"
 
 class ExpenseCategory(models.Model):
-    name = models.CharField(max_length=100, unique=True)
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='expense_categories')
+    name = models.CharField(max_length=100, db_index=True)
 
     class Meta:
         verbose_name_plural = 'Expense Categories'
@@ -225,6 +291,7 @@ class ExpenseCategory(models.Model):
         return self.name
 
 class Expense(models.Model):
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='expenses')
     category = models.ForeignKey(ExpenseCategory, on_delete=models.SET_NULL, null=True, blank=True, related_name='expenses')
     category_name = models.CharField(max_length=100, default='সাধারণ খরচ')
     title = models.CharField(max_length=255)
@@ -240,6 +307,7 @@ class Expense(models.Model):
         return f"{self.title} - {self.amount}"
 
 class Hawlat(models.Model):
+    shop = models.ForeignKey(TenantShop, on_delete=models.CASCADE, null=True, blank=True, related_name='hawlats')
     person_name = models.CharField(max_length=255, default='সাধারণ হাওলাত')
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
     note = models.TextField(blank=True, null=True)
@@ -264,6 +332,7 @@ class UserProfile(models.Model):
         ('staff', 'স্টাফ (Staff - View Only)'),
     ]
 
+    shop = models.ForeignKey(TenantShop, on_delete=models.SET_NULL, null=True, blank=True, related_name='users')
     user = models.OneToOneField('auth.User', on_delete=models.CASCADE, related_name='profile')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='staff')
     full_name = models.CharField(max_length=255, blank=True, null=True)
