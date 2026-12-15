@@ -20,7 +20,8 @@ from .views import (
     UserManagementViewSet,
     BackupTriggerView,
     BackupStatusView,
-    SyncHasanahSubscriptionView
+    SyncHasanahSubscriptionView,
+    SubscriptionPlanConfigView
 )
 
 router = DefaultRouter()
@@ -41,6 +42,7 @@ urlpatterns = [
     path('auth/login/', LoginView.as_view(), name='auth-login'),
     path('auth/register-shop/', RegisterShopView.as_view(), name='auth-register-shop'),
     path('auth/sync-hasanah/', SyncHasanahSubscriptionView.as_view(), name='auth-sync-hasanah'),
+    path('auth/subscription-plans/', SubscriptionPlanConfigView.as_view(), name='auth-subscription-plans'),
     path('auth/me/', MeView.as_view(), name='auth-me'),
     path('auth/logout/', LogoutView.as_view(), name='auth-logout'),
     path('dashboard/stats/', DashboardStatsView.as_view(), name='dashboard-stats'),

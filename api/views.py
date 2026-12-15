@@ -1713,11 +1713,50 @@ class TenantShopViewSet(viewsets.ModelViewSet):
         if 'notes' in request.data:
             shop.notes = str(request.data.get('notes') or '')
 
+        if 'discount_note' in request.data:
+            shop.discount_note = str(request.data.get('discount_note') or '').strip()[:120]
+
+        for field_name in ('custom_monthly_price', 'custom_yearly_price', 'custom_lifetime_price'):
+            if field_name in request.data:
+                raw_val = request.data.get(field_name)
+                if raw_val in (None, '', 'null'):
+                    setattr(shop, field_name, None)
+                else:
+                    try:
+                        parsed_int = int(raw_val)
+                        setattr(shop, field_name, max(0, parsed_int))
+                    except (TypeError, ValueError):
+                        pass
+
         if 'name' in request.data and str(request.data['name']).strip():
             shop.name = str(request.data['name']).strip()
 
         shop.save()
         return Response(TenantShopSerializer(shop).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='impersonate')
+    def impersonate(self, request, pk=None):
+        shop = self.get_object()
+        target_profile = (
+            UserProfile.objects.select_related('user')
+            .filter(shop=shop, user__is_active=True)
+            .order_by('id')
+            .first()
+        )
+        if not target_profile or not target_profile.user:
+            return Response(
+                {'detail': 'এই দোকানে প্রবেশ করার মতো কোনো সক্রিয় ইউজার পাওয়া যায়নি।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        target_user = target_profile.user
+        token, _ = Token.objects.get_or_create(user=target_user)
+        return Response(
+            {
+                'token': token.key,
+                'user': UserSerializer(target_user).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class BackupTriggerView(APIView):
@@ -1806,6 +1845,102 @@ class SyncHasanahSubscriptionView(APIView):
         shop.save(update_fields=['plan_type', 'subscription_ends_at', 'is_active'])
 
         return Response(TenantShopSerializer(shop).data, status=status.HTTP_200_OK)
+
+
+DEFAULT_SUBSCRIPTION_PLANS = {
+    'monthly': {
+        'price': 1500,
+        'enabled': True,
+        'title': 'মাসিক প্ল্যান (Monthly)',
+        'subtitle': 'প্রতি মাসে রিনিউ করুন',
+        'badge': '',
+        'features': [
+            'সম্পূর্ণ HTS GHOR ERP অ্যাক্সেস',
+            'বিক্রয়, ক্রয়, স্টক ও বাকি খাতা',
+            'অটো SMS ও WhatsApp লেজার',
+            '২৪/৭ অনলাইন সাপোর্ট',
+        ],
+    },
+    'yearly': {
+        'price': 15000,
+        'enabled': True,
+        'title': 'বাৎসরিক প্ল্যান (Yearly)',
+        'subtitle': '১ বছরের জন্য সাশ্রয়ী প্যাকেজ',
+        'badge': 'জনপ্রিয়',
+        'features': [
+            '১ বছরের সম্পূর্ণ ERP অ্যাক্সেস',
+            'সব রিপোর্ট, প্রিন্ট মেমো ও ব্যাকআপ',
+            'HTS Assistant AI সহায়িকা',
+            'প্রায় ২ মাসের খরচ সাশ্রয়',
+        ],
+    },
+    'lifetime': {
+        'price': 45000,
+        'enabled': True,
+        'title': 'লাইফটাইম প্ল্যান (Lifetime)',
+        'subtitle': 'একবার পেমেন্ট, আজীবন ব্যবহার',
+        'badge': 'সেরা ভ্যালু',
+        'features': [
+            'আজীবন ERP লাইসেন্স (কোনো মাসিক ফি নেই)',
+            'সকল ভবিষ্যৎ আপডেট ফ্রি',
+            'প্রায়োরিটি টেকনিক্যাল সাপোর্ট',
+            'আনলিমিটেড ইনভয়েস ও কাস্টমার',
+        ],
+    },
+}
+
+
+class SubscriptionPlanConfigView(APIView):
+    """
+    GET: Any authenticated user can read ERP subscription plan pricing & copy.
+    PUT/PATCH: Only Developer (Super Admin) can update plan pricing & copy.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _merged_config(self, raw):
+        merged = {}
+        data = raw if isinstance(raw, dict) else {}
+        for key, defaults in DEFAULT_SUBSCRIPTION_PLANS.items():
+            item = data.get(key) if isinstance(data.get(key), dict) else {}
+            features = item.get('features')
+            if not isinstance(features, list):
+                features = defaults['features']
+            merged[key] = {
+                'price': int(item.get('price') if item.get('price') is not None else defaults['price']),
+                'enabled': bool(item.get('enabled') if item.get('enabled') is not None else defaults['enabled']),
+                'title': str(item.get('title') or defaults['title']),
+                'subtitle': str(item.get('subtitle') or defaults['subtitle']),
+                'badge': str(item.get('badge') if item.get('badge') is not None else defaults['badge']),
+                'features': [str(f).strip() for f in features if str(f).strip()],
+            }
+        return merged
+
+    def get(self, request):
+        from .models import SubscriptionPlanConfig
+        try:
+            obj = SubscriptionPlanConfig.objects.order_by('-id').first()
+            return Response(self._merged_config(obj.config if obj else {}), status=status.HTTP_200_OK)
+        except Exception:
+            return Response(self._merged_config({}), status=status.HTTP_200_OK)
+
+    def put(self, request):
+        return self._save(request)
+
+    def patch(self, request):
+        return self._save(request)
+
+    def _save(self, request):
+        if get_user_role(request.user) != 'developer':
+            return Response({'detail': 'শুধুমাত্র ডেভেলপার এই সেটিংস পরিবর্তন করতে পারবেন।'}, status=status.HTTP_403_FORBIDDEN)
+        from .models import SubscriptionPlanConfig
+        merged = self._merged_config(request.data)
+        obj = SubscriptionPlanConfig.objects.order_by('-id').first()
+        if obj is None:
+            obj = SubscriptionPlanConfig.objects.create(config=merged)
+        else:
+            obj.config = merged
+            obj.save(update_fields=['config', 'updated_at'])
+        return Response(merged, status=status.HTTP_200_OK)
 
 
 

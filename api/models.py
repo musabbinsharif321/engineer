@@ -19,6 +19,10 @@ class TenantShop(models.Model):
     is_active = models.BooleanField(default=True)
     trial_ends_at = models.DateTimeField(blank=True, null=True)
     subscription_ends_at = models.DateTimeField(blank=True, null=True)
+    custom_monthly_price = models.PositiveIntegerField(blank=True, null=True)
+    custom_yearly_price = models.PositiveIntegerField(blank=True, null=True)
+    custom_lifetime_price = models.PositiveIntegerField(blank=True, null=True)
+    discount_note = models.CharField(max_length=120, blank=True, default='')
     notes = models.TextField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -356,6 +360,14 @@ class UserProfile(models.Model):
         elif self.role == 'staff':
             return '👔 স্টাফ (শুধুমাত্র দেখার অনুমতি)'
         return self.role
+
+
+class SubscriptionPlanConfig(models.Model):
+    config = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Subscription Plan Config (updated {self.updated_at})"
 
 
 from django.db.models.signals import post_save

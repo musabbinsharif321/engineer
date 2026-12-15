@@ -26,6 +26,7 @@ class TenantShopSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'owner_name', 'owner_phone', 'owner_email',
             'plan_type', 'is_active', 'trial_ends_at', 'subscription_ends_at',
+            'custom_monthly_price', 'custom_yearly_price', 'custom_lifetime_price', 'discount_note',
             'is_subscription_valid', 'days_remaining', 'notes',
             'users_count', 'transactions_count', 'created_at', 'updated_at',
         ]
@@ -1107,6 +1108,10 @@ class UserSerializer(serializers.ModelSerializer):
             'is_active': shop.is_active,
             'trial_ends_at': shop.trial_ends_at,
             'subscription_ends_at': shop.subscription_ends_at,
+            'custom_monthly_price': shop.custom_monthly_price,
+            'custom_yearly_price': shop.custom_yearly_price,
+            'custom_lifetime_price': shop.custom_lifetime_price,
+            'discount_note': shop.discount_note,
             'is_subscription_valid': shop.is_subscription_valid,
             'days_remaining': shop.days_remaining,
         }
