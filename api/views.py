@@ -1760,5 +1760,51 @@ class BackupStatusView(APIView):
         })
 
 
+class SyncHasanahSubscriptionView(APIView):
+    """
+    Syncs an approved Hasanah Pay subscription back to the current user's TenantShop
+    so plan_type, subscription_ends_at, and days_remaining reflect the approved plan.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from datetime import datetime, timedelta, timezone as dt_timezone
+
+        profile = getattr(request.user, 'profile', None)
+        shop = getattr(profile, 'shop', None) if profile else None
+        if not shop:
+            return Response({'detail': 'No shop associated with this account.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        plan_type = str(request.data.get('plan_type') or '').strip().lower()
+        if plan_type not in ('monthly', 'yearly', 'lifetime'):
+            return Response({'detail': 'Invalid plan_type.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        now = timezone.now()
+        target_end = None
+        next_due_ms = request.data.get('next_due_date_ms')
+        if next_due_ms:
+            try:
+                parsed_dt = datetime.fromtimestamp(float(next_due_ms) / 1000.0, tz=dt_timezone.utc)
+                if parsed_dt > now:
+                    target_end = parsed_dt
+            except Exception:
+                target_end = None
+
+        if target_end is None:
+            if plan_type == 'lifetime':
+                target_end = now + timedelta(days=36500)
+            elif plan_type == 'yearly':
+                target_end = now + timedelta(days=365)
+            else:
+                target_end = now + timedelta(days=30)
+
+        shop.plan_type = plan_type
+        shop.subscription_ends_at = target_end
+        shop.is_active = True
+        shop.save(update_fields=['plan_type', 'subscription_ends_at', 'is_active'])
+
+        return Response(TenantShopSerializer(shop).data, status=status.HTTP_200_OK)
+
+
 
 
