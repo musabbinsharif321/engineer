@@ -110,7 +110,7 @@ def recalculate_party_balances(party):
         payments_tot = (payments_agg['p'] or Decimal('0.00')) + (payments_agg['d'] or Decimal('0.00'))
         
         # Calculate sales commission earned by this engineer
-        sales_with_eng = Transaction.objects.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).filter(notes__contains=str(party.id))
+        sales_with_eng = Transaction.objects.filter(shop=party.shop, transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).filter(notes__contains=str(party.id))
         total_comm = Decimal('0.00')
         for s in sales_with_eng:
             if s.notes and s.notes.strip().startswith('{'):
@@ -233,7 +233,7 @@ def normalize_bn_en_digits(text):
         res = res.replace(b, e)
     return res
 
-def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None, sell_price=None):
+def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None, sell_price=None, shop=None):
     from .models import Product, Category
     if not item_name or not item_name.strip():
         return None
@@ -243,8 +243,10 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
     cleaned_name = re.sub(r'(\b\S+\b)(?:\s+\1)+', r'\1', raw_name, flags=re.IGNORECASE)
     cleaned_norm = normalize_bn_en_digits(cleaned_name.lower())
 
+    base_prod_qs = Product.objects.filter(shop=shop) if shop is not None else Product.objects.all()
+
     # 1. Direct Name Match or Cleaned Name Match
-    exact_match = Product.objects.filter(name__iexact=raw_name).first() or Product.objects.filter(name__iexact=cleaned_name).first()
+    exact_match = base_prod_qs.filter(name__iexact=raw_name).first() or base_prod_qs.filter(name__iexact=cleaned_name).first()
     if exact_match:
         return exact_match
 
@@ -294,7 +296,7 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
     else:
         category_head = 'অন্যান্য'
 
-    candidate_qs = Product.objects.all()
+    candidate_qs = base_prod_qs
 
     # Match existing products
     for prod in candidate_qs:
@@ -394,13 +396,15 @@ def find_or_create_product_for_purchase(item_name, unit, price, brand_param=None
                 return prod
 
     # If no existing product matched, create NEW product automatically with CLEANED NAME
-    cat_obj = Category.objects.filter(name__iexact=category_head).first()
+    cat_qs = Category.objects.filter(shop=shop) if shop is not None else Category.objects.all()
+    cat_obj = cat_qs.filter(name__iexact=category_head).first()
     if not cat_obj:
-        cat_obj = Category.objects.create(name=category_head)
+        cat_obj = Category.objects.create(shop=shop, name=category_head)
 
     sp = float(sell_price) if (sell_price and float(sell_price) > 0) else round((float(price or 0) * 1.1), 2)
 
     new_prod = Product.objects.create(
+        shop=shop,
         name=cleaned_name,
         category=cat_obj,
         category_name=category_head,
@@ -642,7 +646,8 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None, shop=Non
         (bank_p_out_qs.filter(payment_method__in=bank_methods).aggregate(tot=Sum('paid_amount'))['tot'] or Decimal('0.00')) +
         (filtered_exp_qs.filter(payment_method__in=bank_methods).aggregate(tot=Sum('amount'))['tot'] or Decimal('0.00'))
     )
-    banks_initial = Bank.objects.aggregate(tot=Sum('balance'))['tot'] or Decimal('0.00')
+    bank_qs = Bank.objects.filter(shop=shop) if shop is not None else Bank.objects.all()
+    banks_initial = bank_qs.aggregate(tot=Sum('balance'))['tot'] or Decimal('0.00')
     bank_balance = banks_initial + bank_in - bank_out
 
     return cash_balance, bank_balance
@@ -701,12 +706,14 @@ class TransactionSerializer(serializers.ModelSerializer):
         if 'payment_method' in attrs:
             attrs['payment_method'] = pay_method
         curr_status = attrs.get('status') or (self.instance.status if self.instance else 'pending')
+        req = self.context.get('request') if hasattr(self, 'context') else None
+        shop_ctx = attrs.get('shop') or getattr(self.instance, 'shop', None) or getattr(getattr(getattr(req, 'user', None), 'profile', None), 'shop', None)
+        bank_base_qs = Bank.objects.filter(shop=shop_ctx) if shop_ctx is not None else Bank.objects.all()
+        prod_base_qs = Product.objects.filter(shop=shop_ctx) if shop_ctx is not None else Product.objects.all()
 
         # Enforce balance check on money outflows (purchase, payment_out, or sale_return) only when active/approved
         if tx_type in ['purchase', 'payment_out', 'sale_return'] and curr_status not in ['pending', 'draft', 'cancelled', 'rejected']:
             exclude_id = self.instance.id if self.instance else None
-            req = self.context.get('request') if hasattr(self, 'context') else None
-            shop_ctx = getattr(getattr(getattr(req, 'user', None), 'profile', None), 'shop', None) or getattr(self.instance, 'shop', None)
             cash_bal, bank_bal = get_available_balances(exclude_tx_id=exclude_id, shop=shop_ctx)
             
             notes_val = attrs.get('notes') or (self.instance.notes if self.instance else '')
@@ -734,10 +741,10 @@ class TransactionSerializer(serializers.ModelSerializer):
                 bank_id = meta.get('bankId') or meta.get('bank_id')
                 bank_name = meta.get('selectedShopBank') or meta.get('bankName') or meta.get('chequeBank')
                 if bank_id:
-                    target_bank = Bank.objects.filter(id=int(bank_id)).first()
+                    target_bank = bank_base_qs.filter(id=int(bank_id)).first()
                 elif bank_name:
                     clean_bn = str(bank_name).split(' - ')[0].split(' (')[0].strip()
-                    target_bank = Bank.objects.filter(name__icontains=clean_bn).first()
+                    target_bank = bank_base_qs.filter(name__icontains=clean_bn).first()
 
                 avail_balance = target_bank.balance if target_bank else bank_bal
                 bank_label = f"'{target_bank.name}'" if target_bank else "ব্যাংক"
@@ -774,7 +781,7 @@ class TransactionSerializer(serializers.ModelSerializer):
                 for old_item in self.instance.items.all():
                     old_prod = old_item.product
                     if not old_prod and old_item.product_name:
-                        old_prod = Product.objects.filter(name__iexact=old_item.product_name.strip()).first()
+                        old_prod = prod_base_qs.filter(name__iexact=old_item.product_name.strip()).first()
                     if old_prod:
                         old_qty_by_prod[old_prod.id] = old_qty_by_prod.get(old_prod.id, Decimal('0')) + Decimal(str(old_item.quantity or 0))
 
@@ -784,7 +791,7 @@ class TransactionSerializer(serializers.ModelSerializer):
                 for item in attrs['items']:
                     prod = item.get('product')
                     if not prod and item.get('product_name'):
-                        prod = Product.objects.filter(name__iexact=str(item.get('product_name')).strip()).first()
+                        prod = prod_base_qs.filter(name__iexact=str(item.get('product_name')).strip()).first()
                     if prod:
                         qty = Decimal(str(item.get('quantity') or 0))
                         requested_by_prod[prod.id] = requested_by_prod.get(prod.id, Decimal('0')) + qty
@@ -793,7 +800,7 @@ class TransactionSerializer(serializers.ModelSerializer):
                 for item in self.instance.items.all():
                     prod = item.product
                     if not prod and item.product_name:
-                        prod = Product.objects.filter(name__iexact=item.product_name.strip()).first()
+                        prod = prod_base_qs.filter(name__iexact=item.product_name.strip()).first()
                     if prod:
                         qty = Decimal(str(item.quantity or 0))
                         requested_by_prod[prod.id] = requested_by_prod.get(prod.id, Decimal('0')) + qty
@@ -825,6 +832,10 @@ class TransactionSerializer(serializers.ModelSerializer):
             validated_data['party_name'] = party.name
             validated_data['party_phone'] = party.phone
 
+        shop_obj = validated_data.get('shop')
+        prod_qs_create = Product.objects.filter(shop=shop_obj) if shop_obj is not None else Product.objects.all()
+        party_qs_create = Party.objects.filter(shop=shop_obj) if shop_obj is not None else Party.objects.all()
+
         transaction = Transaction.objects.create(**validated_data)
         is_active = transaction.status not in ['pending', 'draft', 'cancelled', 'rejected']
 
@@ -837,13 +848,14 @@ class TransactionSerializer(serializers.ModelSerializer):
             t_item = TransactionItem.objects.create(transaction=transaction, **item_data)
             prod = t_item.product
             if not prod and t_item.product_name:
-                prod = Product.objects.filter(name__iexact=t_item.product_name.strip()).first()
+                prod = prod_qs_create.filter(name__iexact=t_item.product_name.strip()).first()
                 if not prod and is_active:
                     prod = find_or_create_product_for_purchase(
                         item_name=t_item.product_name,
                         unit=t_item.unit,
                         price=t_item.price,
-                        sell_price=sell_price_input
+                        sell_price=sell_price_input,
+                        shop=shop_obj
                     )
                 if prod:
                     t_item.product = prod
@@ -866,7 +878,7 @@ class TransactionSerializer(serializers.ModelSerializer):
                 meta_val = json.loads(transaction.notes.split('\n')[0])
                 eng_id_val = meta_val.get('engineerId') or meta_val.get('selectedEngineerId')
                 if eng_id_val:
-                    eng_obj = Party.objects.filter(id=int(eng_id_val), party_type='engineer').first()
+                    eng_obj = party_qs_create.filter(id=int(eng_id_val), party_type='engineer').first()
                     if eng_obj:
                         recalculate_party_balances(eng_obj)
             except Exception:
@@ -912,13 +924,15 @@ class TransactionSerializer(serializers.ModelSerializer):
                 prod = t_item.product
 
                 if not prod and t_item.product_name:
-                    prod = Product.objects.filter(name__iexact=t_item.product_name.strip()).first()
+                    prod_qs_upd = Product.objects.filter(shop=instance.shop) if instance.shop is not None else Product.objects.all()
+                    prod = prod_qs_upd.filter(name__iexact=t_item.product_name.strip()).first()
                     if not prod and new_is_active:
                         prod = find_or_create_product_for_purchase(
                             item_name=t_item.product_name,
                             unit=t_item.unit,
                             price=t_item.price,
-                            sell_price=sell_price_input
+                            sell_price=sell_price_input,
+                            shop=instance.shop
                         )
                     if prod:
                         t_item.product = prod
@@ -936,12 +950,14 @@ class TransactionSerializer(serializers.ModelSerializer):
             for it in instance.items.all():
                 p = it.product
                 if not p and it.product_name:
-                    p = Product.objects.filter(name__iexact=it.product_name.strip()).first()
+                    prod_qs_upd2 = Product.objects.filter(shop=instance.shop) if instance.shop is not None else Product.objects.all()
+                    p = prod_qs_upd2.filter(name__iexact=it.product_name.strip()).first()
                     if not p:
                         p = find_or_create_product_for_purchase(
                             item_name=it.product_name,
                             unit=it.unit,
-                            price=it.price
+                            price=it.price,
+                            shop=instance.shop
                         )
                     if p:
                         it.product = p

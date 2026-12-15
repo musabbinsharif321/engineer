@@ -48,7 +48,7 @@ from .serializers import (
 def get_request_shop(request):
     user = getattr(request, 'user', None)
     if not user or not user.is_authenticated:
-        return TenantShop.objects.first()
+        return None
     role = get_user_role(user)
     if role == 'developer':
         shop_id = None
@@ -60,10 +60,11 @@ def get_request_shop(request):
             target = TenantShop.objects.filter(id=shop_id).first()
             if target:
                 return target
+        return None
     profile = getattr(user, 'profile', None)
     if profile and profile.shop_id:
         return profile.shop
-    return TenantShop.objects.first()
+    return None
 
 
 class TenantScopedMixin:
@@ -72,7 +73,9 @@ class TenantScopedMixin:
         shop = get_request_shop(self.request)
         if shop is not None:
             return qs.filter(shop=shop)
-        return qs
+        if get_user_role(getattr(self.request, 'user', None)) == 'developer':
+            return qs
+        return qs.none()
 
     def perform_create(self, serializer):
         shop = get_request_shop(self.request)
@@ -145,7 +148,8 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         from .serializers import recalculate_party_balances
-        instance = serializer.save()
+        shop = get_request_shop(self.request)
+        instance = serializer.save(shop=shop)
         recalculate_party_balances(instance)
 
     def perform_update(self, serializer):
@@ -159,6 +163,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not isinstance(parties_data, list):
             return Response({'error': 'parties must be a list'}, status=status.HTTP_400_BAD_REQUEST)
 
+        shop = get_request_shop(request)
         created_count = 0
         updated_count = 0
         errors = []
@@ -174,9 +179,9 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     continue
                 if not phone:
                     phone = f"01000{idx+1:06d}"
-                    party = Party.objects.filter(name=name, address=address).first() if address else None
+                    party = Party.objects.filter(shop=shop, name=name, address=address).first() if address else None
                 else:
-                    party = Party.objects.filter(phone=phone).first()
+                    party = Party.objects.filter(shop=shop, phone=phone).first()
 
                 party_type = item.get('party_type', 'customer')
                 if party_type not in ['customer', 'supplier', 'engineer', 'both']:
@@ -209,6 +214,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     updated_count += 1
                 else:
                     new_p = Party.objects.create(
+                        shop=shop,
                         name=name,
                         phone=phone,
                         party_type=party_type,
@@ -271,9 +277,10 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not isinstance(entries_data, list):
             return Response({'error': 'entries must be a list'}, status=status.HTTP_400_BAD_REQUEST)
 
+        shop = get_request_shop(request)
         default_party = None
         if default_party_id:
-            default_party = Party.objects.filter(id=default_party_id).first()
+            default_party = Party.objects.filter(shop=shop, id=default_party_id).first()
 
         created_transactions_count = 0
         affected_parties = set()
@@ -283,7 +290,8 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             if clear_existing and default_party:
                 Transaction.objects.filter(
                     Q(party=default_party) | Q(party_name__iexact=default_party.name),
-                    Q(notes__icontains='isHistoricalLedger') | Q(invoice_no__icontains=f"-LEG-{default_party.id}-") | Q(invoice_no__icontains='-LEG-')
+                    Q(notes__icontains='isHistoricalLedger') | Q(invoice_no__icontains=f"-LEG-{default_party.id}-") | Q(invoice_no__icontains='-LEG-'),
+                    shop=shop
                 ).delete()
 
             if group_by_date:
@@ -297,7 +305,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     party = None
                     p_id = item.get('party_id')
                     if p_id:
-                        party = Party.objects.filter(id=p_id).first()
+                        party = Party.objects.filter(shop=shop, id=p_id).first()
                     if not party and default_party:
                         party = default_party
 
@@ -305,16 +313,17 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     p_name = str(item.get('name', '') or item.get('customer_name', '') or item.get('party_name', '')).strip()
 
                     if not party and p_phone:
-                        party = Party.objects.filter(phone=p_phone).first()
+                        party = Party.objects.filter(shop=shop, phone=p_phone).first()
                     if not party and p_name:
                         clean_p_name = p_name.strip()
-                        party = Party.objects.filter(name__iexact=clean_p_name).first()
+                        party = Party.objects.filter(shop=shop, name__iexact=clean_p_name).first()
                         if not party:
-                            party = Party.objects.filter(name__icontains=clean_p_name).first()
+                            party = Party.objects.filter(shop=shop, name__icontains=clean_p_name).first()
 
                     if not party:
                         if p_name:
                             party = Party.objects.create(
+                                shop=shop,
                                 name=p_name,
                                 phone=p_phone or f"01000{Party.objects.count() + 1:06d}",
                                 party_type='customer',
@@ -443,6 +452,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     }
 
                     tx = Transaction.objects.create(
+                        shop=shop,
                         party=party,
                         party_name=party.name,
                         party_phone=party.phone,
@@ -487,6 +497,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     }
 
                     Transaction.objects.create(
+                        shop=shop,
                         party=party,
                         party_name=party.name,
                         party_phone=party.phone,
@@ -510,7 +521,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     party = None
                     p_id = item.get('party_id')
                     if p_id:
-                        party = Party.objects.filter(id=p_id).first()
+                        party = Party.objects.filter(shop=shop, id=p_id).first()
                     if not party and default_party:
                         party = default_party
 
@@ -518,16 +529,17 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     p_name = str(item.get('name', '') or item.get('customer_name', '') or item.get('party_name', '')).strip()
 
                     if not party and p_phone:
-                        party = Party.objects.filter(phone=p_phone).first()
+                        party = Party.objects.filter(shop=shop, phone=p_phone).first()
                     if not party and p_name:
                         clean_p_name = p_name.strip()
-                        party = Party.objects.filter(name__iexact=clean_p_name).first()
+                        party = Party.objects.filter(shop=shop, name__iexact=clean_p_name).first()
                         if not party:
-                            party = Party.objects.filter(name__icontains=clean_p_name).first()
+                            party = Party.objects.filter(shop=shop, name__icontains=clean_p_name).first()
 
                     if not party:
                         if p_name:
                             party = Party.objects.create(
+                                shop=shop,
                                 name=p_name,
                                 phone=p_phone or f"01000{Party.objects.count() + 1:06d}",
                                 party_type='customer',
@@ -789,14 +801,16 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='cost_logs')
     def cost_logs(self, request):
+        scoped_qs = self.get_queryset()
         product_id = request.query_params.get('product_id')
         if product_id:
-            data = generate_product_cost_log(product_id)
+            target_p = scoped_qs.filter(id=product_id).first()
+            data = generate_product_cost_log(target_p) if target_p else None
             return Response(data if data else {'error': 'পণ্য খুঁজে পাওয়া যায়নি'}, status=status.HTTP_200_OK if data else status.HTTP_404_NOT_FOUND)
         
-        # If no product_id specified, return logs for all products with transactions
+        # If no product_id specified, return logs for all products in this shop with transactions
         all_logs = []
-        for p in Product.objects.all().order_by('name'):
+        for p in scoped_qs.order_by('name'):
             p_log = generate_product_cost_log(p)
             if p_log and p_log['logs']:
                 all_logs.append(p_log)
@@ -808,6 +822,7 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not isinstance(products_data, list):
             return Response({'error': 'products must be a list'}, status=status.HTTP_400_BAD_REQUEST)
 
+        shop = get_request_shop(request)
         created_count = 0
         updated_count = 0
         errors = []
@@ -822,7 +837,7 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                 category_name = str(item.get('category_name', '') or item.get('category', '') or '').strip()
                 category = None
                 if category_name:
-                    category, _ = Category.objects.get_or_create(name=category_name)
+                    category, _ = Category.objects.get_or_create(shop=shop, name=category_name)
 
                 try:
                     stock = Decimal(str(item.get('stock', 0) or 0))
@@ -850,9 +865,9 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
                 product = None
                 if sku:
-                    product = Product.objects.filter(sku=sku).first()
+                    product = Product.objects.filter(shop=shop, sku=sku).first()
                 if not product:
-                    product = Product.objects.filter(name__iexact=name).first()
+                    product = Product.objects.filter(shop=shop, name__iexact=name).first()
 
                 if product:
                     product.stock = stock
@@ -869,6 +884,7 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     updated_count += 1
                 else:
                     Product.objects.create(
+                        shop=shop,
                         name=name,
                         sku=sku,
                         category=category,
@@ -991,7 +1007,8 @@ class TransactionViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         affected_product_ids = set(instance.items.exclude(product__isnull=True).values_list('product_id', flat=True))
         for item in instance.items.filter(product__isnull=True):
             if item.product_name:
-                matched_p = Product.objects.filter(name__iexact=item.product_name.strip()).first()
+                prod_qs_del = Product.objects.filter(shop=instance.shop) if instance.shop is not None else Product.objects.all()
+                matched_p = prod_qs_del.filter(name__iexact=item.product_name.strip()).first()
                 if matched_p:
                     affected_product_ids.add(matched_p.id)
 
@@ -1015,21 +1032,23 @@ class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     permission_classes = [RoleBasedAccessPermission]
 
     def create(self, request, *args, **kwargs):
+        shop = get_request_shop(request)
         title = (request.data.get('title') or '').strip()
         date = request.data.get('date')
         amount = request.data.get('amount')
 
-        # 1. Prevent duplicate loading/unloading or invoice-linked expenses
+        # 1. Prevent duplicate loading/unloading or invoice-linked expenses (within same shop)
         if title and 'চালান #' in title:
-            existing = Expense.objects.filter(title=title).order_by('-id').first()
+            existing = Expense.objects.filter(shop=shop, title=title).order_by('-id').first()
             if existing:
                 serializer = self.get_serializer(existing)
                 return Response(serializer.data, status=status.HTTP_200_OK)
 
-        # 2. Prevent rapid duplicate submissions within 60 seconds
+        # 2. Prevent rapid duplicate submissions within 60 seconds (within same shop)
         if title and amount:
             one_min_ago = timezone.now() - timedelta(seconds=60)
             dup = Expense.objects.filter(
+                shop=shop,
                 title=title,
                 amount=amount,
                 created_at__gte=one_min_ago
@@ -1063,6 +1082,7 @@ class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not isinstance(expenses_data, list):
             return Response({'error': 'expenses must be a list'}, status=status.HTTP_400_BAD_REQUEST)
 
+        shop = get_request_shop(request)
         created_count = 0
         errors = []
 
@@ -1074,7 +1094,7 @@ class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     continue
 
                 category_name = str(item.get('category_name', '') or item.get('category', 'সাধারণ খরচ') or 'সাধারণ খরচ').strip()
-                cat, _ = ExpenseCategory.objects.get_or_create(name=category_name)
+                cat, _ = ExpenseCategory.objects.get_or_create(shop=shop, name=category_name)
 
                 try:
                     amount = Decimal(str(item.get('amount', 0) or 0))
@@ -1085,6 +1105,7 @@ class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                 payment_method = str(item.get('payment_method', 'ক্যাশ') or 'ক্যাশ').strip()
 
                 expense = Expense(
+                    shop=shop,
                     title=title,
                     category=cat,
                     category_name=cat.name,
@@ -1113,12 +1134,24 @@ class DashboardStatsView(APIView):
         now = timezone.now()
         first_day_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         shop = get_request_shop(request)
+        is_dev = get_user_role(request.user) == 'developer'
 
         # Sales aggregates (excluding pending / unapproved and historical ledger import)
-        tx_base = Transaction.objects.filter(shop=shop) if shop is not None else Transaction.objects.all()
-        party_base = Party.objects.filter(shop=shop) if shop is not None else Party.objects.all()
-        exp_base = Expense.objects.filter(shop=shop) if shop is not None else Expense.objects.all()
-        prod_base = Product.objects.filter(shop=shop) if shop is not None else Product.objects.all()
+        if shop is not None:
+            tx_base = Transaction.objects.filter(shop=shop)
+            party_base = Party.objects.filter(shop=shop)
+            exp_base = Expense.objects.filter(shop=shop)
+            prod_base = Product.objects.filter(shop=shop)
+        elif is_dev:
+            tx_base = Transaction.objects.all()
+            party_base = Party.objects.all()
+            exp_base = Expense.objects.all()
+            prod_base = Product.objects.all()
+        else:
+            tx_base = Transaction.objects.none()
+            party_base = Party.objects.none()
+            exp_base = Expense.objects.none()
+            prod_base = Product.objects.none()
 
         sales_qs = tx_base.filter(transaction_type='sale').exclude(status__in=['pending', 'draft', 'cancelled', 'rejected']).exclude(notes__contains='isHistoricalLedger')
         total_sales = sales_qs.aggregate(total=Sum('total_amount'))['total'] or 0

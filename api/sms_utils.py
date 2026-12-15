@@ -184,7 +184,7 @@ def send_invoice_sms_async(transaction) -> None:
         settings = (
             ShopSettings.objects.filter(shop=transaction.shop).first()
             if getattr(transaction, 'shop_id', None)
-            else ShopSettings.objects.first()
+            else None
         )
         if not settings or not settings.sms_enabled:
             return
