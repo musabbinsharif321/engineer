@@ -1350,13 +1350,15 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         shop = get_request_shop(self.request)
         if shop is not None:
             return qs.filter(profile__shop=shop)
-        return qs
+        return qs.none()
 
     def create(self, request, *args, **kwargs):
         email = request.data.get('email', '').strip().lower()
         username = request.data.get('username', '').strip()
         password = request.data.get('password', '').strip()
         role = request.data.get('role', 'staff').strip()
+        if role == 'developer' and get_user_role(request.user) != 'developer':
+            role = 'admin'
         full_name = request.data.get('full_name', '').strip()
         phone = request.data.get('phone', '').strip()
         is_active = request.data.get('is_active', True)
