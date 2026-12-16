@@ -909,6 +909,13 @@ class TransactionSerializer(serializers.ModelSerializer):
             instance.items.all().delete()
 
         # 3. Update instance attributes
+        if 'party' in validated_data and validated_data.get('party'):
+            p_obj = validated_data['party']
+            if not validated_data.get('party_name'):
+                validated_data['party_name'] = p_obj.name
+            if not validated_data.get('party_phone'):
+                validated_data['party_phone'] = p_obj.phone
+
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()

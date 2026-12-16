@@ -68,13 +68,7 @@ class RoleBasedAccessPermission(permissions.BasePermission):
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
 
-                # For PUT / PATCH:
-                # Admin CANNOT edit core invoice fields (items, total_amount, subtotal, party, party_id, transaction_type, discount).
-                # Admin CAN update notes (settling labor/loading charges, delivery remarks) and status.
-                forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-                if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                    raise PermissionDenied('ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
-
+                # For PUT / PATCH: Admin and Developer can edit invoices / transactions
                 return True
 
             # For all other resources, Admin has full access
@@ -108,10 +102,6 @@ class RoleBasedAccessPermission(permissions.BasePermission):
                     return True
                 if request.method == 'DELETE':
                     raise PermissionDenied('ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
-
-                forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-                if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                    raise PermissionDenied('ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।')
 
                 return True
 

@@ -954,22 +954,14 @@ class TransactionViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     def update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role == 'admin':
-            forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-            if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                return Response({'detail': 'ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
-        elif role != 'developer':
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
-        if role == 'admin':
-            forbidden_edit_fields = {'items', 'total_amount', 'subtotal', 'party', 'party_id', 'transaction_type', 'discount'}
-            if isinstance(request.data, dict) and any(k in request.data for k in forbidden_edit_fields):
-                return Response({'detail': 'ইনভয়েস বা লেনদেনের পণ্য তালিকা, মোট টাকা বা খরিদ্দার সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
-        elif role != 'developer':
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in ['admin', 'developer']:
+            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
