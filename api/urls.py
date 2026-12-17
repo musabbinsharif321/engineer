@@ -16,6 +16,8 @@ from .views import (
     MeView,
     LogoutView,
     SendRegistrationOTPView,
+    SendPasswordResetOTPView,
+    ResetPasswordWithOTPView,
     RegisterShopView,
     TenantShopViewSet,
     UserManagementViewSet,
@@ -42,6 +44,8 @@ router.register(r'admin/shops', TenantShopViewSet, basename='admin-shops')
 urlpatterns = [
     path('auth/login/', LoginView.as_view(), name='auth-login'),
     path('auth/send-registration-otp/', SendRegistrationOTPView.as_view(), name='auth-send-registration-otp'),
+    path('auth/forgot-password/send-otp/', SendPasswordResetOTPView.as_view(), name='auth-forgot-password-send-otp'),
+    path('auth/forgot-password/reset/', ResetPasswordWithOTPView.as_view(), name='auth-forgot-password-reset'),
     path('auth/register-shop/', RegisterShopView.as_view(), name='auth-register-shop'),
     path('auth/sync-hasanah/', SyncHasanahSubscriptionView.as_view(), name='auth-sync-hasanah'),
     path('auth/subscription-plans/', SubscriptionPlanConfigView.as_view(), name='auth-subscription-plans'),

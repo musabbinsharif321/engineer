@@ -14,8 +14,13 @@ from django.conf import settings
 from django.core.mail import send_mail
 from datetime import timedelta
 from decimal import Decimal
+import html
+import logging
 import re
 import secrets
+import threading
+
+logger = logging.getLogger(__name__)
 
 from .permissions import RoleBasedAccessPermission, IsAdminUserOnly, get_user_role
 from .models import (
@@ -1295,6 +1300,7 @@ class LoginView(APIView):
             }, status=status.HTTP_401_UNAUTHORIZED)
 
         token, _ = Token.objects.get_or_create(user=user)
+        _send_login_alert_email_async(user, request)
         serializer = UserSerializer(user)
         return Response({
             'token': token.key,
@@ -1517,6 +1523,233 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         return Response({'detail': 'ব্যবহারকারী সফলভাবে মুছে ফেলা হয়েছে।'}, status=status.HTTP_204_NO_CONTENT)
 
 
+def _send_transactional_email(to_email, subject, plain_msg, html_msg):
+    """
+    Sends transactional email using Brevo HTTPS API (recommended for Railway),
+    falling back to Resend HTTPS API, and finally Django SMTP / console backend.
+    Returns True if a real email provider/SMTP is configured, False for console dev mode.
+    """
+    brevo_api_key = getattr(settings, 'BREVO_API_KEY', '').strip()
+    resend_api_key = getattr(settings, 'RESEND_API_KEY', '').strip()
+    smtp_configured = bool(getattr(settings, 'EMAIL_HOST_USER', '') and getattr(settings, 'EMAIL_HOST_PASSWORD', ''))
+
+    if brevo_api_key:
+        import json as _json
+        import urllib.request as _urllib_request
+        import urllib.error as _urllib_error
+
+        sender_email = (
+            getattr(settings, 'BREVO_SENDER_EMAIL', '').strip()
+            or getattr(settings, 'EMAIL_HOST_USER', '').strip()
+            or 'musabbinsharif321@gmail.com'
+        )
+        sender_name = getattr(settings, 'BREVO_SENDER_NAME', '').strip() or 'HTS GHOR'
+        payload = _json.dumps({
+            'sender': {'name': sender_name, 'email': sender_email},
+            'to': [{'email': to_email}],
+            'subject': subject,
+            'htmlContent': html_msg,
+            'textContent': plain_msg,
+        }).encode('utf-8')
+        req = _urllib_request.Request(
+            'https://api.brevo.com/v3/smtp/email',
+            data=payload,
+            headers={
+                'api-key': brevo_api_key,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': 'HTS-GHOR-ERP/1.0',
+            },
+            method='POST',
+        )
+        try:
+            with _urllib_request.urlopen(req, timeout=15) as resp:
+                resp.read()
+        except _urllib_error.HTTPError as http_err:
+            err_body = http_err.read().decode('utf-8', errors='ignore')
+            raise RuntimeError(f'Brevo API HTTP {http_err.code}: {err_body}')
+        return True
+
+    if resend_api_key:
+        import json as _json
+        import urllib.request as _urllib_request
+        import urllib.error as _urllib_error
+
+        from_addr = getattr(settings, 'RESEND_FROM_EMAIL', '').strip() or 'HTS GHOR <onboarding@resend.dev>'
+        payload = _json.dumps({
+            'from': from_addr,
+            'to': [to_email],
+            'subject': subject,
+            'html': html_msg,
+            'text': plain_msg,
+        }).encode('utf-8')
+        req = _urllib_request.Request(
+            'https://api.resend.com/emails',
+            data=payload,
+            headers={
+                'Authorization': f'Bearer {resend_api_key}',
+                'Content-Type': 'application/json',
+                'User-Agent': 'HTS-GHOR-ERP/1.0',
+            },
+            method='POST',
+        )
+        try:
+            with _urllib_request.urlopen(req, timeout=15) as resp:
+                resp.read()
+        except _urllib_error.HTTPError as http_err:
+            err_body = http_err.read().decode('utf-8', errors='ignore')
+            raise RuntimeError(f'Resend API HTTP {http_err.code}: {err_body}')
+        return True
+
+    send_mail(
+        subject=subject,
+        message=plain_msg,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[to_email],
+        html_message=html_msg,
+        fail_silently=False,
+    )
+    return smtp_configured
+
+
+def _parse_client_device(user_agent):
+    ua = (user_agent or '').strip()
+    if not ua:
+        return 'অজানা ডিভাইস'
+
+    ua_low = ua.lower()
+    if 'edg/' in ua_low or 'edge/' in ua_low:
+        browser = 'Microsoft Edge'
+    elif 'opr/' in ua_low or 'opera' in ua_low:
+        browser = 'Opera'
+    elif 'firefox/' in ua_low:
+        browser = 'Firefox'
+    elif 'chrome/' in ua_low or 'crios/' in ua_low:
+        browser = 'Google Chrome'
+    elif 'safari/' in ua_low:
+        browser = 'Safari'
+    else:
+        browser = 'ওয়েব ব্রাউজার'
+
+    if 'iphone' in ua_low:
+        os_name = 'iPhone (iOS)'
+    elif 'ipad' in ua_low:
+        os_name = 'iPad (iPadOS)'
+    elif 'android' in ua_low:
+        os_name = 'Android'
+    elif 'windows' in ua_low:
+        os_name = 'Windows PC'
+    elif 'mac os x' in ua_low or 'macintosh' in ua_low:
+        os_name = 'macOS'
+    elif 'linux' in ua_low:
+        os_name = 'Linux'
+    else:
+        os_name = 'অজানা OS'
+
+    return f'{browser} ({os_name})'
+
+
+def _get_client_ip(request):
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if forwarded:
+        ip = forwarded.split(',')[0].strip()
+        if ip:
+            return ip
+    return (request.META.get('REMOTE_ADDR') or 'অজানা').strip()
+
+
+def _send_login_alert_email_async(user, request):
+    """
+    Sends a login security alert email to the user's Gmail/email in a background thread
+    so login response time is never delayed.
+    """
+    to_email = (getattr(user, 'email', '') or '').strip().lower()
+    if not to_email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', to_email):
+        return
+
+    profile = getattr(user, 'profile', None)
+    display_name = (
+        (profile.full_name if profile and profile.full_name else '')
+        or user.first_name
+        or user.username
+    )
+    shop_name = (
+        profile.shop.name
+        if profile and getattr(profile, 'shop', None) and profile.shop.name
+        else 'HTS GHOR'
+    )
+    role_map = {
+        'developer': 'ডেভেলপার (Super Admin)',
+        'admin': 'অ্যাডমিন',
+        'manager': 'ম্যানেজার',
+        'staff': 'স্টাফ',
+    }
+    role_key = get_user_role(user)
+    role_label = role_map.get(role_key, role_key)
+
+    local_now = timezone.localtime(timezone.now())
+    login_time_str = local_now.strftime('%d %B %Y, %I:%M %p (Bangladesh Time)')
+    ip_addr = _get_client_ip(request)
+    device_info = _parse_client_device(request.META.get('HTTP_USER_AGENT', ''))
+
+    subject = 'HTS GHOR - নতুন লগইন অ্যালার্ট (Login Alert)'
+    plain_msg = (
+        f'আসসালামু আলাইকুম {display_name},\n\n'
+        f'আপনার {to_email} ইমেইল দিয়ে HTS GHOR অ্যাকাউন্টে নতুন একটি লগইন সম্পন্ন হয়েছে।\n\n'
+        f'লগইনের বিবরণ:\n'
+        f'- ইমেইল: {to_email}\n'
+        f'- দোকান: {shop_name}\n'
+        f'- ভূমিকা: {role_label}\n'
+        f'- সময় ও তারিখ: {login_time_str}\n'
+        f'- ডিভাইস ও ব্রাউজার: {device_info}\n'
+        f'- IP ঠিকানা: {ip_addr}\n\n'
+        f'যদি আপনি নিজেই লগইন করে থাকেন, তবে এই ইমেইলটি উপেক্ষা করতে পারেন।\n'
+        f'আর যদি এটি আপনি না হয়ে থাকেন, তবে এখনই লগইন পেজের "পাসওয়ার্ড ভুলে গেছেন?" অপশন ব্যবহার করে পাসওয়ার্ড পরিবর্তন করুন এবং অ্যাডমিনের সাথে যোগাযোগ করুন।\n\n'
+        f'ধন্যবাদ,\nHTS GHOR সিকিউরিটি টিম'
+    )
+
+    safe_name = html.escape(display_name)
+    safe_email = html.escape(to_email)
+    safe_shop = html.escape(shop_name)
+    safe_role = html.escape(role_label)
+    safe_time = html.escape(login_time_str)
+    safe_device = html.escape(device_info)
+    safe_ip = html.escape(ip_addr)
+
+    html_msg = (
+        '<div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+        '<div style="text-align: center; margin-bottom: 18px;">'
+        '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+        '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px; font-weight: bold;">নতুন লগইন সিকিউরিটি অ্যালার্ট</p>'
+        '</div>'
+        '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8;">'
+        f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 10px;">আসসালামু আলাইকুম <strong>{safe_name}</strong>,</p>'
+        f'<p style="color: #3f3426; font-size: 13.5px; line-height: 1.6; margin: 0 0 16px;">আপনার <strong>{safe_email}</strong> ইমেইল দিয়ে <strong>HTS GHOR</strong> অ্যাকাউন্টে নতুন একটি লগইন সম্পন্ন হয়েছে।</p>'
+        '<table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #fdfaf3; border: 1px solid #efe3c8; border-radius: 10px; overflow: hidden;">'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45; border-bottom: 1px solid #efe3c8; width: 38%;"><strong>ইমেইল</strong></td><td style="padding: 9px 12px; color: #1e293b; border-bottom: 1px solid #efe3c8;">{safe_email}</td></tr>'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45; border-bottom: 1px solid #efe3c8;"><strong>দোকানের নাম</strong></td><td style="padding: 9px 12px; color: #1e293b; border-bottom: 1px solid #efe3c8;">{safe_shop}</td></tr>'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45; border-bottom: 1px solid #efe3c8;"><strong>ভূমিকা (Role)</strong></td><td style="padding: 9px 12px; color: #1e293b; border-bottom: 1px solid #efe3c8;">{safe_role}</td></tr>'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45; border-bottom: 1px solid #efe3c8;"><strong>সময় ও তারিখ</strong></td><td style="padding: 9px 12px; color: #1e293b; border-bottom: 1px solid #efe3c8;">{safe_time}</td></tr>'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45; border-bottom: 1px solid #efe3c8;"><strong>ডিভাইস ও ব্রাউজার</strong></td><td style="padding: 9px 12px; color: #1e293b; border-bottom: 1px solid #efe3c8;">{safe_device}</td></tr>'
+        f'<tr><td style="padding: 9px 12px; color: #6b5a45;"><strong>IP ঠিকানা</strong></td><td style="padding: 9px 12px; color: #1e293b;">{safe_ip}</td></tr>'
+        '</table>'
+        '<div style="margin-top: 16px; padding: 12px 14px; background: #fff8eb; border-left: 4px solid #d4af37; border-radius: 6px; font-size: 12.5px; color: #5c4928; line-height: 1.55;">'
+        '<strong>নিরাপত্তা নির্দেশনা:</strong> আপনি নিজে লগইন করে থাকলে কিছু করার প্রয়োজন নেই। আর যদি এটি আপনি না হয়ে থাকেন, তবে দ্রুত লগইন পেজের <strong>"পাসওয়ার্ড ভুলে গেছেন?"</strong> অপশন থেকে পাসওয়ার্ড পরিবর্তন করুন এবং অ্যাডমিনের সাথে যোগাযোগ করুন।'
+        '</div>'
+        '</div>'
+        '<p style="text-align: center; color: #8c7b65; font-size: 11px; margin: 14px 0 0;">© HTS GHOR • এটি একটি স্বয়ংক্রিয় নিরাপত্তা নোটিফিকেশন ইমেইল।</p>'
+        '</div>'
+    )
+
+    def _worker():
+        try:
+            _send_transactional_email(to_email, subject, plain_msg, html_msg)
+        except Exception as exc:
+            logger.warning('Failed to send login alert email to %s: %s', to_email, exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 class SendRegistrationOTPView(APIView):
     """
     Sends a 6-digit OTP verification code to the user's email (Gmail) before creating a new shop.
@@ -1575,83 +1808,8 @@ class SendRegistrationOTPView(APIView):
             '</div></div>'
         )
 
-        brevo_api_key = getattr(settings, 'BREVO_API_KEY', '').strip()
-        resend_api_key = getattr(settings, 'RESEND_API_KEY', '').strip()
-        smtp_configured = bool(getattr(settings, 'EMAIL_HOST_USER', '') and getattr(settings, 'EMAIL_HOST_PASSWORD', ''))
         try:
-            if brevo_api_key:
-                import json as _json
-                import urllib.request as _urllib_request
-                import urllib.error as _urllib_error
-
-                sender_email = (
-                    getattr(settings, 'BREVO_SENDER_EMAIL', '').strip()
-                    or getattr(settings, 'EMAIL_HOST_USER', '').strip()
-                    or 'musabbinsharif321@gmail.com'
-                )
-                sender_name = getattr(settings, 'BREVO_SENDER_NAME', '').strip() or 'HTS GHOR'
-                payload = _json.dumps({
-                    'sender': {'name': sender_name, 'email': sender_email},
-                    'to': [{'email': email}],
-                    'subject': subject,
-                    'htmlContent': html_msg,
-                    'textContent': plain_msg,
-                }).encode('utf-8')
-                req = _urllib_request.Request(
-                    'https://api.brevo.com/v3/smtp/email',
-                    data=payload,
-                    headers={
-                        'api-key': brevo_api_key,
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json',
-                        'User-Agent': 'HTS-GHOR-ERP/1.0',
-                    },
-                    method='POST',
-                )
-                try:
-                    with _urllib_request.urlopen(req, timeout=15) as resp:
-                        resp.read()
-                except _urllib_error.HTTPError as http_err:
-                    err_body = http_err.read().decode('utf-8', errors='ignore')
-                    raise RuntimeError(f'Brevo API HTTP {http_err.code}: {err_body}')
-            elif resend_api_key:
-                import json as _json
-                import urllib.request as _urllib_request
-                import urllib.error as _urllib_error
-
-                from_addr = getattr(settings, 'RESEND_FROM_EMAIL', '').strip() or 'HTS GHOR <onboarding@resend.dev>'
-                payload = _json.dumps({
-                    'from': from_addr,
-                    'to': [email],
-                    'subject': subject,
-                    'html': html_msg,
-                    'text': plain_msg,
-                }).encode('utf-8')
-                req = _urllib_request.Request(
-                    'https://api.resend.com/emails',
-                    data=payload,
-                    headers={
-                        'Authorization': f'Bearer {resend_api_key}',
-                        'Content-Type': 'application/json',
-                        'User-Agent': 'HTS-GHOR-ERP/1.0',
-                    },
-                    method='POST',
-                )
-                try:
-                    with _urllib_request.urlopen(req, timeout=15) as resp:
-                        resp.read()
-                except _urllib_error.HTTPError as http_err:
-                    err_body = http_err.read().decode('utf-8', errors='ignore')
-                    raise RuntimeError(f'Resend API HTTP {http_err.code}: {err_body}')
-            else:
-                send_mail(
-                    subject=subject,
-                    message=plain_msg,
-                    from_email=settings.DEFAULT_FROM_EMAIL,
-                    recipient_list=[email],
-                    html_message=html_msg,
-                    fail_silently=False,
-                )
+            mail_configured = _send_transactional_email(email, subject, plain_msg, html_msg)
         except Exception as exc:
             EmailOTP.objects.filter(email__iexact=email).delete()
             return Response(
@@ -1659,7 +1817,7 @@ class SendRegistrationOTPView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-        if not brevo_api_key and not resend_api_key and not smtp_configured:
+        if not mail_configured:
             return Response({
                 'message': 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
                 'cooldown': 60,
@@ -1670,6 +1828,197 @@ class SendRegistrationOTPView(APIView):
             'message': f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।',
             'cooldown': 60,
             'smtp_configured': True,
+        }, status=status.HTTP_200_OK)
+
+
+class SendPasswordResetOTPView(APIView):
+    """
+    Sends a 6-digit OTP verification code to a registered user's email for password reset.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        email = str(request.data.get('email') or '').strip().lower()
+
+        if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            return Response(
+                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            return Response(
+                {'detail': f"'{email}' ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।"},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        if not user.is_active or (hasattr(user, 'profile') and user.profile and not user.profile.is_active):
+            return Response(
+                {'detail': 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        latest = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
+        if latest:
+            elapsed = (timezone.now() - latest.created_at).total_seconds()
+            if elapsed < 60:
+                wait_sec = int(60 - elapsed) + 1
+                return Response(
+                    {'detail': f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', 'retry_after': wait_sec},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS
+                )
+
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        expires_at = timezone.now() + timedelta(minutes=10)
+
+        EmailOTP.objects.filter(email__iexact=email).delete()
+        EmailOTP.objects.create(email=email, otp_code=otp_code, expires_at=expires_at)
+
+        display_name = (
+            (user.profile.full_name if hasattr(user, 'profile') and user.profile and user.profile.full_name else '')
+            or user.first_name
+            or user.username
+        )
+        subject = 'HTS GHOR - পাসওয়ার্ড রিসেট OTP কোড'
+        plain_msg = (
+            f'আসসালামু আলাইকুম {display_name},\n\n'
+            f'আপনার HTS GHOR অ্যাকাউন্টের পাসওয়ার্ড রিসেট করার জন্য ৬ সংখ্যার OTP কোড হলো: {otp_code}\n\n'
+            f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। আপনি যদি এই অনুরোধ না করে থাকেন, তবে ইমেইলটি উপেক্ষা করুন এবং কোডটি কারো সাথে শেয়ার করবেন না।\n\n'
+            f'ধন্যবাদ,\nHTS GHOR টিম'
+        )
+        html_msg = (
+            '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+            '<div style="text-align: center; margin-bottom: 16px;">'
+            '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+            '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">পাসওয়ার্ড রিসেট ভেরিফিকেশন কোড</p>'
+            '</div>'
+            '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+            f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;">প্রিয় <strong>{display_name}</strong>, আপনার পাসওয়ার্ড রিসেট করার OTP কোড:</p>'
+            f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+            '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। নিরাপত্তার স্বার্থে কোডটি কারো সাথে শেয়ার করবেন না।</p>'
+            '</div></div>'
+        )
+
+        try:
+            mail_configured = _send_transactional_email(email, subject, plain_msg, html_msg)
+        except Exception as exc:
+            EmailOTP.objects.filter(email__iexact=email).delete()
+            return Response(
+                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        if not mail_configured:
+            return Response({
+                'message': 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
+                'cooldown': 60,
+                'smtp_configured': False,
+            }, status=status.HTTP_200_OK)
+
+        return Response({
+            'message': f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।',
+            'cooldown': 60,
+            'smtp_configured': True,
+        }, status=status.HTTP_200_OK)
+
+
+class ResetPasswordWithOTPView(APIView):
+    """
+    Verifies the 6-digit email OTP and resets the user's password.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        def to_en_digits(val):
+            if not val:
+                return ''
+            val = str(val).strip()
+            for b, e in zip("০১২৩৪৫৬৭৮৯", "0123456789"):
+                val = val.replace(b, e)
+            return val
+
+        email = str(request.data.get('email') or '').strip().lower()
+        otp_code = to_en_digits(request.data.get('otp') or '')
+        new_password = str(request.data.get('new_password') or '').strip()
+        confirm_password = request.data.get('confirm_password')
+
+        if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            return Response(
+                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not otp_code or not re.match(r'^\d{6}$', otp_code):
+            return Response(
+                {'detail': 'অনুগ্রহ করে আপনার ইমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not new_password or len(new_password) < 6:
+            return Response(
+                {'detail': 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if confirm_password is not None and str(confirm_password).strip() != new_password:
+            return Response(
+                {'detail': 'নতুন পাসওয়ার্ড ও কনফার্ম পাসওয়ার্ড মেলেনি।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            return Response(
+                {'detail': 'এই ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        if not user.is_active or (hasattr(user, 'profile') and user.profile and not user.profile.is_active):
+            return Response(
+                {'detail': 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        otp_record = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
+        if not otp_record:
+            return Response(
+                {'detail': 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if timezone.now() > otp_record.expires_at:
+            otp_record.delete()
+            return Response(
+                {'detail': 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if otp_record.attempts >= 5:
+            otp_record.delete()
+            return Response(
+                {'detail': 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not secrets.compare_digest(otp_record.otp_code, otp_code):
+            otp_record.attempts += 1
+            otp_record.save(update_fields=['attempts'])
+            remaining = max(0, 5 - otp_record.attempts)
+            return Response(
+                {'detail': f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        otp_record.delete()
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+
+        # Invalidate existing auth tokens so old sessions must re-authenticate
+        Token.objects.filter(user=user).delete()
+
+        return Response({
+            'message': 'আপনার পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে! এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।',
         }, status=status.HTTP_200_OK)
 
 
