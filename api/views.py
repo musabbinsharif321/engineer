@@ -1575,26 +1575,93 @@ class SendRegistrationOTPView(APIView):
             '</div></div>'
         )
 
+        brevo_api_key = getattr(settings, 'BREVO_API_KEY', '').strip()
+        resend_api_key = getattr(settings, 'RESEND_API_KEY', '').strip()
         smtp_configured = bool(getattr(settings, 'EMAIL_HOST_USER', '') and getattr(settings, 'EMAIL_HOST_PASSWORD', ''))
         try:
-            send_mail(
-                subject=subject,
-                message=plain_msg,
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[email],
-                html_message=html_msg,
-                fail_silently=False,
-            )
+            if brevo_api_key:
+                import json as _json
+                import urllib.request as _urllib_request
+                import urllib.error as _urllib_error
+
+                sender_email = (
+                    getattr(settings, 'BREVO_SENDER_EMAIL', '').strip()
+                    or getattr(settings, 'EMAIL_HOST_USER', '').strip()
+                    or 'musabbinsharif321@gmail.com'
+                )
+                sender_name = getattr(settings, 'BREVO_SENDER_NAME', '').strip() or 'HTS GHOR'
+                payload = _json.dumps({
+                    'sender': {'name': sender_name, 'email': sender_email},
+                    'to': [{'email': email}],
+                    'subject': subject,
+                    'htmlContent': html_msg,
+                    'textContent': plain_msg,
+                }).encode('utf-8')
+                req = _urllib_request.Request(
+                    'https://api.brevo.com/v3/smtp/email',
+                    data=payload,
+                    headers={
+                        'api-key': brevo_api_key,
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'User-Agent': 'HTS-GHOR-ERP/1.0',
+                    },
+                    method='POST',
+                )
+                try:
+                    with _urllib_request.urlopen(req, timeout=15) as resp:
+                        resp.read()
+                except _urllib_error.HTTPError as http_err:
+                    err_body = http_err.read().decode('utf-8', errors='ignore')
+                    raise RuntimeError(f'Brevo API HTTP {http_err.code}: {err_body}')
+            elif resend_api_key:
+                import json as _json
+                import urllib.request as _urllib_request
+                import urllib.error as _urllib_error
+
+                from_addr = getattr(settings, 'RESEND_FROM_EMAIL', '').strip() or 'HTS GHOR <onboarding@resend.dev>'
+                payload = _json.dumps({
+                    'from': from_addr,
+                    'to': [email],
+                    'subject': subject,
+                    'html': html_msg,
+                    'text': plain_msg,
+                }).encode('utf-8')
+                req = _urllib_request.Request(
+                    'https://api.resend.com/emails',
+                    data=payload,
+                    headers={
+                        'Authorization': f'Bearer {resend_api_key}',
+                        'Content-Type': 'application/json',
+                        'User-Agent': 'HTS-GHOR-ERP/1.0',
+                    },
+                    method='POST',
+                )
+                try:
+                    with _urllib_request.urlopen(req, timeout=15) as resp:
+                        resp.read()
+                except _urllib_error.HTTPError as http_err:
+                    err_body = http_err.read().decode('utf-8', errors='ignore')
+                    raise RuntimeError(f'Resend API HTTP {http_err.code}: {err_body}')
+            else:
+                send_mail(
+                    subject=subject,
+                    message=plain_msg,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[email],
+                    html_message=html_msg,
+                    fail_silently=False,
+                )
         except Exception as exc:
             EmailOTP.objects.filter(email__iexact=email).delete()
             return Response(
-                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। SMTP সেটিংস যাচাই করুন। ({exc})'},
+                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-        if not smtp_configured:
+        if not brevo_api_key and not resend_api_key and not smtp_configured:
             return Response({
-                'message': 'লোকাল ডেভ মোড: SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
+                'message': 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
                 'cooldown': 60,
                 'smtp_configured': False,
             }, status=status.HTTP_200_OK)

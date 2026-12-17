@@ -186,14 +186,21 @@ REST_FRAMEWORK = {
     ],
 }
 
-# Email / Gmail SMTP configuration for Registration OTP verification
+# Email / Brevo HTTPS API (recommended for Railway) + Resend + Gmail SMTP fallback
+BREVO_API_KEY = os.environ.get('BREVO_API_KEY', '').strip()
+BREVO_SENDER_EMAIL = os.environ.get('BREVO_SENDER_EMAIL', '').strip() or os.environ.get('EMAIL_HOST_USER', '').strip()
+BREVO_SENDER_NAME = os.environ.get('BREVO_SENDER_NAME', '').strip() or 'HTS GHOR'
+
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip()
+RESEND_FROM_EMAIL = os.environ.get('RESEND_FROM_EMAIL', '').strip() or 'HTS GHOR <onboarding@resend.dev>'
+
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() == 'true'
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '').strip()
-EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip()
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip().replace(' ', '')
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', '').strip() or (
-    f"HTS GHOR <{EMAIL_HOST_USER}>" if EMAIL_HOST_USER else 'HTS GHOR <noreply@htsghor.com>'
+    f"HTS GHOR <{EMAIL_HOST_USER}>" if EMAIL_HOST_USER else RESEND_FROM_EMAIL
 )
 if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
     EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
