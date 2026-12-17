@@ -370,6 +370,20 @@ class SubscriptionPlanConfig(models.Model):
         return f"Subscription Plan Config (updated {self.updated_at})"
 
 
+class EmailOTP(models.Model):
+    email = models.EmailField(db_index=True)
+    otp_code = models.CharField(max_length=6)
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"OTP for {self.email} (expires {self.expires_at})"
+
+
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.contrib.auth.models import User

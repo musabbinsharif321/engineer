@@ -10,8 +10,12 @@ from django.contrib.auth.models import User
 from django.db.models import Sum, Count, F, Q, Case, When, Value, IntegerField
 from django.db import transaction
 from django.utils import timezone
+from django.conf import settings
+from django.core.mail import send_mail
 from datetime import timedelta
 from decimal import Decimal
+import re
+import secrets
 
 from .permissions import RoleBasedAccessPermission, IsAdminUserOnly, get_user_role
 from .models import (
@@ -27,7 +31,8 @@ from .models import (
     ExpenseCategory,
     Expense,
     Hawlat,
-    UserProfile
+    UserProfile,
+    EmailOTP
 )
 from .serializers import (
     TenantShopSerializer,
@@ -1512,10 +1517,100 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         return Response({'detail': 'ব্যবহারকারী সফলভাবে মুছে ফেলা হয়েছে।'}, status=status.HTTP_204_NO_CONTENT)
 
 
+class SendRegistrationOTPView(APIView):
+    """
+    Sends a 6-digit OTP verification code to the user's email (Gmail) before creating a new shop.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        email = str(request.data.get('email') or '').strip().lower()
+        business_name = str(request.data.get('business_name') or '').strip() or 'HTS GHOR'
+
+        if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            return Response(
+                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if User.objects.filter(email__iexact=email).exists():
+            return Response(
+                {'detail': f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        latest = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
+        if latest:
+            elapsed = (timezone.now() - latest.created_at).total_seconds()
+            if elapsed < 60:
+                wait_sec = int(60 - elapsed) + 1
+                return Response(
+                    {'detail': f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', 'retry_after': wait_sec},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS
+                )
+
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        expires_at = timezone.now() + timedelta(minutes=10)
+
+        EmailOTP.objects.filter(email__iexact=email).delete()
+        EmailOTP.objects.create(email=email, otp_code=otp_code, expires_at=expires_at)
+
+        subject = 'HTS GHOR - আপনার ইমেইল ভেরিফিকেশন OTP কোড'
+        plain_msg = (
+            f'আসসালামু আলাইকুম,\n\n'
+            f'"{business_name}" দোকান রেজিস্ট্রেশনের জন্য আপনার ৬ সংখ্যার OTP ভেরিফিকেশন কোড হলো: {otp_code}\n\n'
+            f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। অনুগ্রহ করে এই কোডটি অন্য কারো সাথে শেয়ার করবেন না।\n\n'
+            f'ধন্যবাদ,\nHTS GHOR টিম'
+        )
+        html_msg = (
+            '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+            '<div style="text-align: center; margin-bottom: 16px;">'
+            '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+            '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">ইমেইল ভেরিফিকেশন কোড</p>'
+            '</div>'
+            '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+            f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;"><strong>{business_name}</strong> অ্যাকাউন্ট খোলার জন্য আপনার OTP কোড:</p>'
+            f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+            '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। কারো সাথে শেয়ার করবেন না।</p>'
+            '</div></div>'
+        )
+
+        smtp_configured = bool(getattr(settings, 'EMAIL_HOST_USER', '') and getattr(settings, 'EMAIL_HOST_PASSWORD', ''))
+        try:
+            send_mail(
+                subject=subject,
+                message=plain_msg,
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[email],
+                html_message=html_msg,
+                fail_silently=False,
+            )
+        except Exception as exc:
+            EmailOTP.objects.filter(email__iexact=email).delete()
+            return Response(
+                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। SMTP সেটিংস যাচাই করুন। ({exc})'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        if not smtp_configured:
+            return Response({
+                'message': 'লোকাল ডেভ মোড: SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
+                'cooldown': 60,
+                'smtp_configured': False,
+            }, status=status.HTTP_200_OK)
+
+        return Response({
+            'message': f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।',
+            'cooldown': 60,
+            'smtp_configured': True,
+        }, status=status.HTTP_200_OK)
+
+
 class RegisterShopView(APIView):
     """
     Public self-registration endpoint: creates an isolated TenantShop with a 7-day free trial,
     default ShopSettings, and an Admin user account for the client.
+    Requires valid 6-digit email OTP verification.
     """
     permission_classes = [permissions.AllowAny]
 
@@ -1526,6 +1621,7 @@ class RegisterShopView(APIView):
         phone = str(request.data.get('phone') or '').strip()
         email = str(request.data.get('email') or '').strip().lower()
         password = str(request.data.get('password') or '').strip()
+        otp_code = str(request.data.get('otp') or '').strip()
 
         if not business_name or not owner_name or not email or not password:
             return Response(
@@ -1542,6 +1638,41 @@ class RegisterShopView(APIView):
                 {'detail': f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।"},
                 status=status.HTTP_400_BAD_REQUEST
             )
+
+        if not otp_code or not re.match(r'^\d{6}$', otp_code):
+            return Response(
+                {'detail': 'অনুগ্রহ করে আপনার জিমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        otp_record = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
+        if not otp_record:
+            return Response(
+                {'detail': 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if timezone.now() > otp_record.expires_at:
+            otp_record.delete()
+            return Response(
+                {'detail': 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if otp_record.attempts >= 5:
+            otp_record.delete()
+            return Response(
+                {'detail': 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if not secrets.compare_digest(otp_record.otp_code, otp_code):
+            otp_record.attempts += 1
+            otp_record.save(update_fields=['attempts'])
+            remaining = max(0, 5 - otp_record.attempts)
+            return Response(
+                {'detail': f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        otp_record.delete()
 
         base_username = email.split('@')[0].replace('.', '_').replace('-', '_')
         username = base_username
