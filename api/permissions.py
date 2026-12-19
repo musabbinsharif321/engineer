@@ -54,7 +54,15 @@ class RoleBasedAccessPermission(permissions.BasePermission):
                 return True
             raise PermissionDenied('স্টাফ হিসেবে আপনার কোনো তথ্য তৈরি, পরিবর্তন বা মুছে ফেলার অনুমতি নেই (শুধুমাত্র দেখার অনুমতি রয়েছে)।')
 
-        # 3. Admin permissions
+        # 3. Manager restrictions (cannot modify shop settings)
+        if role == 'manager':
+            view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
+            is_settings = 'setting' in str(view_name).lower() or getattr(view, 'is_settings_view', False)
+            if is_settings and request.method not in permissions.SAFE_METHODS:
+                raise PermissionDenied('শুধুমাত্র অ্যাডমিন বা ডেভেলপার দোকানের সেটিংস পরিবর্তন করতে পারবেন।')
+            return True
+
+        # 4. Admin permissions
         if role == 'admin':
             view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
             is_transaction = 'transaction' in str(view_name).lower() or getattr(view, 'is_transaction_view', False)
@@ -89,6 +97,13 @@ class RoleBasedAccessPermission(permissions.BasePermission):
             if request.method in permissions.SAFE_METHODS:
                 return True
             raise PermissionDenied('স্টাফ হিসেবে আপনার কোনো তথ্য পরিবর্তন বা মুছে ফেলার অনুমতি নেই।')
+
+        if role == 'manager':
+            view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()
+            is_settings = 'setting' in str(view_name).lower() or getattr(view, 'is_settings_view', False)
+            if is_settings and request.method not in permissions.SAFE_METHODS:
+                raise PermissionDenied('শুধুমাত্র অ্যাডমিন বা ডেভেলপার দোকানের সেটিংস পরিবর্তন করতে পারবেন।')
+            return True
 
         if role == 'admin':
             view_name = getattr(view, 'basename', '') or getattr(view, '__class__', {}).__name__.lower()

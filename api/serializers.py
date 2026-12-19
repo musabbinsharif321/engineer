@@ -185,6 +185,34 @@ class ProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = '__all__'
 
+    def update(self, instance, validated_data):
+        from .services import _is_wac_enabled_for_product, recalculate_product_stock_and_cost
+        wac_enabled = _is_wac_enabled_for_product(instance)
+        has_active_purchases = (
+            TransactionItem.objects
+            .filter(product=instance, transaction__transaction_type='purchase')
+            .exclude(transaction__status__in=['pending', 'draft', 'cancelled', 'rejected'])
+            .exists()
+        )
+
+        if 'purchase_price' in validated_data:
+            if wac_enabled:
+                if has_active_purchases:
+                    # Protect auto-calculated WAC from manual overwrite when purchase history exists
+                    validated_data.pop('purchase_price', None)
+                else:
+                    # No purchase invoices yet: allow fixing initial/opening purchase price
+                    validated_data['opening_purchase_price'] = validated_data['purchase_price']
+            else:
+                # Manual cost mode: if no purchase invoices exist yet and opening_stock > 0, keep opening_purchase_price synced
+                if not has_active_purchases and (instance.opening_stock or Decimal('0')) > 0:
+                    validated_data.setdefault('opening_purchase_price', validated_data['purchase_price'])
+
+        updated = super().update(instance, validated_data)
+        if wac_enabled and has_active_purchases and validated_data.get('needs_price_review') is False:
+            recalculate_product_stock_and_cost(updated)
+        return updated
+
 class BankSerializer(serializers.ModelSerializer):
     class Meta:
         model = Bank
@@ -206,18 +234,21 @@ class TransactionItemSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(read_only=True)
     quantity = RoundedDecimalField(max_digits=10, decimal_places=2, required=False)
     price = RoundedDecimalField(max_digits=12, decimal_places=2, required=False)
+    cost_price = RoundedDecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
     total = RoundedDecimalField(max_digits=12, decimal_places=2, required=False)
     sell_price = RoundedDecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
     buy_price = serializers.SerializerMethodField()
 
     def get_buy_price(self, obj):
+        if obj.cost_price is not None and obj.cost_price > 0:
+            return float(obj.cost_price)
         if obj.product and obj.product.purchase_price:
             return float(obj.product.purchase_price)
         return 0.0
 
     class Meta:
         model = TransactionItem
-        fields = ['id', 'product', 'product_name', 'quantity', 'price', 'sell_price', 'buy_price', 'unit', 'total']
+        fields = ['id', 'product', 'product_name', 'quantity', 'price', 'cost_price', 'sell_price', 'buy_price', 'unit', 'total']
 
 import re
 
@@ -653,7 +684,36 @@ def get_available_balances(exclude_tx_id=None, exclude_expense_id=None, shop=Non
     return cash_balance, bank_balance
 
 
-from .services import recalculate_product_stock_and_cost
+from .services import recalculate_product_stock_and_cost, _is_wac_enabled_for_shop
+
+
+def _stamp_transaction_wac_metadata(notes_str, tx_type, wac_on, overwrite=False):
+    """
+    Stamps per-invoice `wacApplied` (and enforces `isLandedCostAuto = False` when WAC is OFF on purchases)
+    inside the first-line JSON metadata of `Transaction.notes`, preserving any trailing user notes.
+    """
+    if tx_type not in ('purchase', 'sale', 'sale_return', 'purchase_return'):
+        return notes_str
+    import json
+    raw = notes_str or ''
+    meta = {}
+    trailing = ''
+    if raw.strip().startswith('{'):
+        lines = raw.split('\n', 1)
+        try:
+            meta = json.loads(lines[0])
+            trailing = f"\n{lines[1]}" if len(lines) > 1 else ''
+        except Exception:
+            return raw
+    elif raw.strip():
+        trailing = f"\n{raw}"
+
+    if overwrite or 'wacApplied' not in meta:
+        meta['wacApplied'] = bool(wac_on)
+    if tx_type == 'purchase' and not wac_on and (overwrite or 'isLandedCostAuto' not in meta or meta.get('wacApplied') is False):
+        meta['isLandedCostAuto'] = False
+
+    return json.dumps(meta, ensure_ascii=False) + trailing
 
 class TransactionSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(read_only=True)
@@ -672,7 +732,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         total_cost = Decimal('0.00')
         for item in obj.items.all():
             cost_rate = Decimal('0.00')
-            if item.product and item.product.purchase_price:
+            if item.cost_price is not None and item.cost_price > 0:
+                cost_rate = item.cost_price
+            elif item.product and item.product.purchase_price:
                 cost_rate = item.product.purchase_price
             total_cost += cost_rate * (item.quantity or Decimal('0'))
         return float(total_cost)
@@ -683,7 +745,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         total_cost = Decimal('0.00')
         for item in obj.items.all():
             cost_rate = Decimal('0.00')
-            if item.product and item.product.purchase_price:
+            if item.cost_price is not None and item.cost_price > 0:
+                cost_rate = item.cost_price
+            elif item.product and item.product.purchase_price:
                 cost_rate = item.product.purchase_price
             total_cost += cost_rate * (item.quantity or Decimal('0'))
         subtotal = obj.subtotal or Decimal('0.00')
@@ -836,6 +900,16 @@ class TransactionSerializer(serializers.ModelSerializer):
         prod_qs_create = Product.objects.filter(shop=shop_obj) if shop_obj is not None else Product.objects.all()
         party_qs_create = Party.objects.filter(shop=shop_obj) if shop_obj is not None else Party.objects.all()
 
+        tx_status_init = validated_data.get('status', 'completed')
+        if tx_status_init not in ['pending', 'draft', 'cancelled', 'rejected']:
+            wac_now = _is_wac_enabled_for_shop(shop_obj)
+            validated_data['notes'] = _stamp_transaction_wac_metadata(
+                validated_data.get('notes'),
+                validated_data.get('transaction_type', 'sale'),
+                wac_now,
+                overwrite=False,
+            )
+
         transaction = Transaction.objects.create(**validated_data)
         is_active = transaction.status not in ['pending', 'draft', 'cancelled', 'rejected']
 
@@ -843,7 +917,7 @@ class TransactionSerializer(serializers.ModelSerializer):
 
         for item_data in items_data:
             sell_price_input = item_data.pop('sell_price', None)
-            item_data.pop('cost_price', None)
+            explicit_cost_price = item_data.pop('cost_price', None)
 
             t_item = TransactionItem.objects.create(transaction=transaction, **item_data)
             prod = t_item.product
@@ -860,6 +934,14 @@ class TransactionSerializer(serializers.ModelSerializer):
                 if prod:
                     t_item.product = prod
                     t_item.save(update_fields=['product'])
+
+            if transaction.transaction_type in ['sale', 'sale_return']:
+                snap_cost = explicit_cost_price if (explicit_cost_price is not None and explicit_cost_price > 0) else (
+                    prod.purchase_price if (prod and prod.purchase_price) else None
+                )
+                if snap_cost is not None:
+                    t_item.cost_price = snap_cost
+                    t_item.save(update_fields=['cost_price'])
 
             if prod and is_active:
                 affected_product_ids.add(prod.id)
@@ -901,8 +983,21 @@ class TransactionSerializer(serializers.ModelSerializer):
         old_paid = Decimal(str(instance.paid_amount or 0))
 
         affected_product_ids = set(instance.items.exclude(product__isnull=True).values_list('product_id', flat=True))
+        old_cost_by_prod = {
+            it.product_id: it.cost_price
+            for it in instance.items.all()
+            if it.product_id and it.cost_price is not None and it.cost_price > 0
+        }
 
         old_is_active = instance.status not in ['pending', 'draft', 'cancelled', 'rejected']
+        old_wac_applied = None
+        if instance.notes and instance.notes.strip().startswith('{'):
+            try:
+                old_meta = json.loads(instance.notes.split('\n')[0])
+                if 'wacApplied' in old_meta:
+                    old_wac_applied = old_meta['wacApplied']
+            except Exception:
+                pass
 
         # 1. Delete old items if new items provided
         if items_data is not None:
@@ -918,6 +1013,13 @@ class TransactionSerializer(serializers.ModelSerializer):
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
+        if old_is_active and old_wac_applied is not None and instance.notes and instance.notes.strip().startswith('{'):
+            instance.notes = _stamp_transaction_wac_metadata(
+                instance.notes,
+                instance.transaction_type,
+                bool(old_wac_applied),
+                overwrite=False,
+            )
         instance.save()
 
         new_is_active = instance.status not in ['pending', 'draft', 'cancelled', 'rejected']
@@ -926,7 +1028,7 @@ class TransactionSerializer(serializers.ModelSerializer):
         if items_data is not None:
             for item_data in items_data:
                 sell_price_input = item_data.pop('sell_price', None)
-                item_data.pop('cost_price', None)
+                explicit_cost_price = item_data.pop('cost_price', None)
                 t_item = TransactionItem.objects.create(transaction=instance, **item_data)
                 prod = t_item.product
 
@@ -945,6 +1047,16 @@ class TransactionSerializer(serializers.ModelSerializer):
                         t_item.product = prod
                         t_item.save(update_fields=['product'])
 
+                if instance.transaction_type in ['sale', 'sale_return']:
+                    snap_cost = explicit_cost_price if (explicit_cost_price is not None and explicit_cost_price > 0) else (
+                        old_cost_by_prod.get(prod.id) if (prod and prod.id in old_cost_by_prod) else (
+                            prod.purchase_price if (prod and prod.purchase_price) else None
+                        )
+                    )
+                    if snap_cost is not None:
+                        t_item.cost_price = snap_cost
+                        t_item.save(update_fields=['cost_price'])
+
                 if prod and new_is_active:
                     affected_product_ids.add(prod.id)
                     if instance.transaction_type == 'purchase' and sell_price_input is not None and float(sell_price_input) > 0:
@@ -952,8 +1064,18 @@ class TransactionSerializer(serializers.ModelSerializer):
                         prod.save(update_fields=['sell_price'])
 
         # 4b. When transitioning from unapproved (pending/draft) to active (approved),
-        # ensure any unlinked items now create/find products and get added to affected_product_ids
+        # stamp active WAC mode at approval time and ensure any unlinked items link products
         if not old_is_active and new_is_active:
+            wac_at_approval = _is_wac_enabled_for_shop(instance.shop)
+            stamped_notes = _stamp_transaction_wac_metadata(
+                instance.notes,
+                instance.transaction_type,
+                wac_at_approval,
+                overwrite=True,
+            )
+            if stamped_notes != instance.notes:
+                instance.notes = stamped_notes
+                instance.save(update_fields=['notes'])
             for it in instance.items.all():
                 p = it.product
                 if not p and it.product_name:
@@ -970,6 +1092,9 @@ class TransactionSerializer(serializers.ModelSerializer):
                         it.product = p
                         it.save(update_fields=['product'])
                 if p:
+                    if instance.transaction_type in ['sale', 'sale_return'] and it.cost_price is None and p.purchase_price:
+                        it.cost_price = p.purchase_price
+                        it.save(update_fields=['cost_price'])
                     affected_product_ids.add(p.id)
 
         # 5. Recalculate party balances for old and new party if either state was/is active

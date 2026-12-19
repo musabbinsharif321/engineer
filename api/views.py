@@ -96,6 +96,7 @@ class ShopSettingsViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = ShopSettings.objects.all()
     serializer_class = ShopSettingsSerializer
     permission_classes = [RoleBasedAccessPermission]
+    is_settings_view = True
 
     def get_queryset(self):
         shop = get_request_shop(self.request)
@@ -106,6 +107,14 @@ class ShopSettingsViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         if not ShopSettings.objects.exists():
             ShopSettings.objects.create()
         return ShopSettings.objects.all()
+
+    def perform_update(self, serializer):
+        from .services import recalculate_all_shop_products_wac
+        prev_wac = bool(serializer.instance.weighted_average_cost_enabled) if serializer.instance else True
+        instance = serializer.save()
+        # If Weighted Average Cost was just toggled ON, immediately sync all products' WAC
+        if not prev_wac and instance.weighted_average_cost_enabled:
+            recalculate_all_shop_products_wac(shop=instance.shop)
 
     @action(detail=False, methods=['post'], url_path='test-sms')
     def test_sms(self, request):
@@ -880,8 +889,35 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     product = Product.objects.filter(shop=shop, name__iexact=name).first()
 
                 if product:
-                    product.stock = stock
-                    product.purchase_price = purchase_price
+                    from .services import _is_wac_enabled_for_product, recalculate_product_stock_and_cost
+                    has_active_tx = (
+                        TransactionItem.objects
+                        .filter(product=product)
+                        .exclude(transaction__status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                        .exists()
+                    )
+                    has_active_purchases = (
+                        TransactionItem.objects
+                        .filter(product=product, transaction__transaction_type='purchase')
+                        .exclude(transaction__status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                        .exists()
+                    )
+                    wac_on = _is_wac_enabled_for_product(product)
+
+                    if not has_active_tx:
+                        product.opening_stock = stock
+                        product.stock = stock
+                    else:
+                        # Adjust opening_stock by delta so imported stock persists across future recalculations
+                        stock_delta = stock - (product.stock or Decimal('0.00'))
+                        product.opening_stock = max(Decimal('0.00'), (product.opening_stock or Decimal('0.00')) + stock_delta)
+                        product.stock = stock
+
+                    if not wac_on or not has_active_purchases:
+                        product.purchase_price = purchase_price
+                        if not has_active_purchases:
+                            product.opening_purchase_price = purchase_price
+
                     product.sell_price = sell_price
                     if category:
                         product.category = category
@@ -891,6 +927,8 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                     if brand:
                         product.brand = brand
                     product.save()
+                    if has_active_tx:
+                        recalculate_product_stock_and_cost(product)
                     updated_count += 1
                 else:
                     Product.objects.create(
@@ -899,10 +937,12 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                         sku=sku,
                         category=category,
                         category_name=category.name if category else '',
+                        opening_stock=stock,
                         stock=stock,
                         min_stock=min_stock,
                         unit=unit,
                         purchase_price=purchase_price,
+                        opening_purchase_price=purchase_price,
                         sell_price=sell_price,
                         brand=brand
                     )
@@ -1455,6 +1495,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             profile.avatar = avatar
         profile.is_active = bool(is_active)
         profile.save()
+        user.refresh_from_db()
 
         return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
@@ -1512,6 +1553,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             profile.is_active = bool(is_active)
         profile.save()
+        user.refresh_from_db()
 
         return Response(UserSerializer(user).data, status=status.HTTP_200_OK)
 

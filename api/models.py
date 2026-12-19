@@ -82,6 +82,7 @@ class ShopSettings(models.Model):
         blank=True,
         default='প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
     )
+    weighted_average_cost_enabled = models.BooleanField(default=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -173,6 +174,7 @@ class Product(models.Model):
     min_stock = models.DecimalField(max_digits=10, decimal_places=2, default=5)
     unit = models.CharField(max_length=50, default='পিস')
     purchase_price = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    opening_purchase_price = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
     sell_price = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
     brand = models.CharField(max_length=100, blank=True, null=True)
     description = models.TextField(blank=True, null=True)
@@ -184,6 +186,8 @@ class Product(models.Model):
     def save(self, *args, **kwargs):
         if not self.pk and (self.opening_stock is None or self.opening_stock == 0) and self.stock:
             self.opening_stock = self.stock
+        if not self.pk and (self.opening_purchase_price is None or self.opening_purchase_price == 0) and self.purchase_price:
+            self.opening_purchase_price = self.purchase_price
         if self.category_name and not self.category:
             cat_obj, _ = Category.objects.get_or_create(shop=self.shop, name=self.category_name.strip())
             self.category = cat_obj
@@ -278,6 +282,7 @@ class TransactionItem(models.Model):
     product_name = models.CharField(max_length=255)
     quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
     price = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    cost_price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True, default=None)
     unit = models.CharField(max_length=50, default='পিস')
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
 
