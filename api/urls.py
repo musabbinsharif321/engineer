@@ -24,7 +24,9 @@ from .views import (
     BackupTriggerView,
     BackupStatusView,
     SyncHasanahSubscriptionView,
-    SubscriptionPlanConfigView
+    SubscriptionPlanConfigView,
+    AssistantLiveContextView,
+    PortalMeView
 )
 
 router = DefaultRouter()
@@ -52,6 +54,8 @@ urlpatterns = [
     path('auth/me/', MeView.as_view(), name='auth-me'),
     path('auth/logout/', LogoutView.as_view(), name='auth-logout'),
     path('dashboard/stats/', DashboardStatsView.as_view(), name='dashboard-stats'),
+    path('assistant/context/', AssistantLiveContextView.as_view(), name='assistant-context'),
+    path('portal/me/', PortalMeView.as_view(), name='portal-me'),
     path('backup/trigger/', BackupTriggerView.as_view(), name='backup-trigger'),
     path('backup/status/', BackupStatusView.as_view(), name='backup-status'),
     path('', include(router.urls)),

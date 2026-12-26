@@ -70,6 +70,9 @@ def get_request_shop(request):
             target = TenantShop.objects.filter(id=shop_id).first()
             if target:
                 return target
+        profile = getattr(user, 'profile', None)
+        if profile and profile.shop_id:
+            return profile.shop
         return None
     profile = getattr(user, 'profile', None)
     if profile and profile.shop_id:
@@ -170,11 +173,35 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         shop = get_request_shop(self.request)
         instance = serializer.save(shop=shop)
         recalculate_party_balances(instance)
+        _provision_party_portal_account(instance, force_reset=False)
 
     def perform_update(self, serializer):
         from .serializers import recalculate_party_balances
+        prev_email = (serializer.instance.email or '').strip().lower() if serializer.instance else ''
         instance = serializer.save()
         recalculate_party_balances(instance)
+        new_email = (instance.email or '').strip().lower()
+        if new_email and new_email != prev_email:
+            _provision_party_portal_account(instance, force_reset=False)
+
+    @action(detail=True, methods=['post'], url_path='resend-portal-credentials')
+    def resend_portal_credentials(self, request, pk=None):
+        party = self.get_object()
+        if party.party_type not in ('customer', 'both', 'engineer'):
+            return Response(
+                {'detail': 'শুধুমাত্র কাস্টমার বা ইঞ্জিনিয়ারের জন্য পোর্টাল অ্যাক্সেস পাঠানো যায়।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        email = (party.email or '').strip()
+        if not email or '@' not in email:
+            return Response(
+                {'detail': 'এই প্রোফাইলে বৈধ জিমেইল (Email) যুক্ত নেই। আগে প্রোফাইল এডিট করে জিমেইল যোগ করুন।'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        result = _provision_party_portal_account(party, force_reset=True)
+        if not result.get('ok'):
+            return Response({'detail': result.get('message', 'পোর্টাল পাসওয়ার্ড পাঠানো যায়নি।')}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'detail': result.get('message', 'পোর্টাল লগইন তথ্য ইমেইলে পাঠানো হয়েছে।'), 'email': email}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='bulk-import')
     def bulk_import(self, request):
@@ -1484,6 +1511,12 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         user.save()
 
         shop = get_request_shop(request)
+        if shop is None and get_user_role(request.user) == 'developer':
+            req_shop_id = request.data.get('shop_id')
+            if req_shop_id:
+                shop = TenantShop.objects.filter(id=req_shop_id).first()
+            if shop is None and role != 'developer':
+                shop = TenantShop.objects.order_by('id').first()
         profile, _ = UserProfile.objects.get_or_create(user=user)
         if shop is not None:
             profile.shop = shop
@@ -2557,5 +2590,837 @@ class SubscriptionPlanConfigView(APIView):
         return Response(merged, status=status.HTTP_200_OK)
 
 
+class AssistantLiveContextView(APIView):
+    """
+    Strictly tenant-isolated live business snapshot for the HTS ERP AI Assistant.
+    Resolves the shop exclusively from the authenticated user's token via get_request_shop(request).
+    Never trusts any client-supplied shop_id for non-developer users, and masks cost/profit data
+    for non-admin/non-developer roles.
+    """
+    permission_classes = [permissions.IsAuthenticated, RoleBasedAccessPermission]
 
+    def _to_float(self, val):
+        try:
+            return round(float(val or 0), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _extract_keywords(self, raw_query):
+        if not raw_query:
+            return []
+        stop_words = {
+            'আজকে', 'আজকের', 'আজ', 'মোট', 'কত', 'টাকা', 'বাকি', 'আদায়', 'আদায়',
+            'বিক্রি', 'বিক্রয়', 'বিক্রয়', 'স্টক', 'কম', 'আছে', 'কোন', 'কোনো', 'কার',
+            'কাছে', 'সবচেয়ে', 'সবচেয়ে', 'বেশি', 'খরচ', 'কাস্টমার', 'সাপ্লায়ার', 'সাপ্লায়ার',
+            'পণ্য', 'পণ্যের', 'হিসাব', 'দেখাও', 'বলো', 'বলেন', 'কি', 'কী', 'এবং', 'ও',
+            'today', 'total', 'how', 'much', 'many', 'stock', 'low', 'due', 'dues',
+            'sales', 'sale', 'expense', 'customer', 'supplier', 'product', 'show', 'list',
+        }
+        tokens = re.findall(r'[\w\u0980-\u09FF]+', raw_query.lower())
+        keywords = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok not in stop_words and tok not in keywords:
+                keywords.append(tok)
+            if len(keywords) >= 5:
+                break
+        return keywords
+
+    def get(self, request):
+        role = get_user_role(request.user)
+        shop = get_request_shop(request)
+
+        # Strict isolation: never aggregate across multiple tenants
+        if shop is None:
+            return Response({
+                'scoped': False,
+                'role': role,
+                'message': 'কোনো নির্দিষ্ট দোকান নির্বাচিত নেই।',
+            }, status=status.HTTP_200_OK)
+
+        can_see_cost_data = role in ('developer', 'admin')
+
+        now = timezone.localtime(timezone.now())
+        today = now.date()
+        start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+        # All querysets strictly scoped to this single tenant shop
+        tx_base = (
+            Transaction.objects.filter(shop=shop)
+            .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+            .exclude(notes__contains='isHistoricalLedger')
+        )
+        party_base = Party.objects.filter(shop=shop)
+        prod_base = Product.objects.filter(shop=shop)
+        exp_base = Expense.objects.filter(shop=shop)
+        bank_base = Bank.objects.filter(shop=shop)
+        hawlat_base = Hawlat.objects.filter(shop=shop, is_settled=False)
+
+        # Today's aggregates
+        today_tx = tx_base.filter(created_at__gte=start_of_today)
+        today_sales_agg = today_tx.filter(transaction_type='sale').aggregate(
+            total=Sum('total_amount'),
+            paid=Sum('paid_amount'),
+            due=Sum('due_amount'),
+            count=Count('id'),
+        )
+        today_payment_in = today_tx.filter(transaction_type='payment_in').aggregate(
+            total=Sum('paid_amount'), count=Count('id')
+        )
+        today_payment_out = today_tx.filter(transaction_type='payment_out').aggregate(
+            total=Sum('paid_amount')
+        )['total']
+        today_purchases = today_tx.filter(transaction_type='purchase').aggregate(
+            total=Sum('total_amount')
+        )['total']
+        today_expenses = exp_base.filter(date=today).aggregate(total=Sum('amount'))['total']
+
+        # Month's aggregates
+        month_tx = tx_base.filter(created_at__gte=start_of_month)
+        month_sales = month_tx.filter(transaction_type='sale').aggregate(
+            total=Sum('total_amount'),
+            paid=Sum('paid_amount'),
+            count=Count('id'),
+        )
+        month_payment_in = month_tx.filter(transaction_type='payment_in').aggregate(
+            total=Sum('paid_amount')
+        )['total']
+        month_purchases = month_tx.filter(transaction_type='purchase').aggregate(
+            total=Sum('total_amount')
+        )['total']
+        month_expenses = exp_base.filter(date__gte=start_of_month.date()).aggregate(
+            total=Sum('amount')
+        )['total']
+
+        # Dues, payables, banks, hawlats
+        customer_due_total = party_base.filter(party_type__in=['customer', 'both']).aggregate(
+            total=Sum('total_due')
+        )['total']
+        customer_advance_total = party_base.filter(party_type__in=['customer', 'both']).aggregate(
+            total=Sum('advance_balance')
+        )['total']
+        supplier_due_total = party_base.filter(party_type__in=['supplier', 'both']).aggregate(
+            total=Sum('total_due')
+        )['total']
+        unsettled_hawlat_total = hawlat_base.aggregate(total=Sum('amount'))['total']
+
+        top_due_customers = [
+            {
+                'name': p.name,
+                'phone': p.phone,
+                'due': self._to_float(p.total_due),
+                'credit_limit': self._to_float(p.credit_limit),
+            }
+            for p in party_base.filter(party_type__in=['customer', 'both'], total_due__gt=0)
+            .order_by('-total_due')[:8]
+        ]
+
+        banks = [
+            {
+                'name': b.name,
+                'balance': self._to_float(b.balance),
+            }
+            for b in bank_base.order_by('-balance')[:10]
+        ]
+
+        # Pending cheques due within next 7 days (including overdue)
+        upcoming_cheque_cutoff = today + timedelta(days=7)
+        pending_cheques = [
+            {
+                'invoice_no': c.invoice_no,
+                'party_name': c.party_name or (c.party.name if c.party else ''),
+                'amount': self._to_float(c.paid_amount or c.total_amount),
+                'due_date': str(c.cheque_due_date) if c.cheque_due_date else None,
+            }
+            for c in tx_base.filter(
+                payment_method='cheque',
+                cheque_status='pending',
+                cheque_due_date__isnull=False,
+                cheque_due_date__lte=upcoming_cheque_cutoff,
+            ).order_by('cheque_due_date')[:6]
+        ]
+
+        # Inventory summary & low stock
+        total_products = prod_base.count()
+        out_of_stock_count = prod_base.filter(stock__lte=0).count()
+        low_stock_qs = prod_base.filter(stock__lte=F('min_stock')).order_by('stock')
+        low_stock_count = low_stock_qs.count()
+        low_stock_items = [
+            {
+                'name': item.name,
+                'stock': self._to_float(item.stock),
+                'min_stock': self._to_float(item.min_stock),
+                'unit': item.unit,
+                'sell_price': self._to_float(item.sell_price),
+            }
+            for item in low_stock_qs[:12]
+        ]
+
+        # Optional targeted lookup within THIS shop based on user's question
+        raw_q = (request.query_params.get('q') or '').strip()
+        keywords = self._extract_keywords(raw_q)
+        matched_products = []
+        matched_parties = []
+
+        if keywords:
+            prod_q = Q()
+            party_q = Q()
+            for kw in keywords:
+                prod_q |= Q(name__icontains=kw) | Q(brand__icontains=kw) | Q(category_name__icontains=kw) | Q(sku__icontains=kw)
+                party_q |= Q(name__icontains=kw) | Q(business_name__icontains=kw) | Q(phone__icontains=kw)
+
+            for p in prod_base.filter(prod_q).order_by('-stock')[:10]:
+                entry = {
+                    'name': p.name,
+                    'brand': p.brand or '',
+                    'stock': self._to_float(p.stock),
+                    'unit': p.unit,
+                    'sell_price': self._to_float(p.sell_price),
+                }
+                if can_see_cost_data:
+                    entry['purchase_price'] = self._to_float(p.purchase_price)
+                matched_products.append(entry)
+
+            for pt in party_base.filter(party_q).order_by('-total_due')[:8]:
+                matched_parties.append({
+                    'name': pt.name,
+                    'type': pt.party_type,
+                    'phone': pt.phone,
+                    'due': self._to_float(pt.total_due),
+                    'advance': self._to_float(pt.advance_balance),
+                    'credit_limit': self._to_float(pt.credit_limit),
+                })
+
+        shop_settings = ShopSettings.objects.filter(shop=shop).first()
+        shop_display_name = (shop_settings.business_name if shop_settings and shop_settings.business_name else shop.name)
+        currency = (shop_settings.currency if shop_settings and shop_settings.currency else '৳')
+
+        payload = {
+            'scoped': True,
+            'shop_name': shop_display_name,
+            'currency': currency,
+            'role': role,
+            'today_date': str(today),
+            'today': {
+                'sales_total': self._to_float(today_sales_agg['total']),
+                'sales_paid': self._to_float(today_sales_agg['paid']),
+                'sales_due': self._to_float(today_sales_agg['due']),
+                'sales_count': today_sales_agg['count'] or 0,
+                'due_collection_payment_in': self._to_float(today_payment_in['total']),
+                'due_collection_count': today_payment_in['count'] or 0,
+                'payment_out': self._to_float(today_payment_out),
+                'purchases_total': self._to_float(today_purchases),
+                'expenses_total': self._to_float(today_expenses),
+            },
+            'this_month': {
+                'sales_total': self._to_float(month_sales['total']),
+                'sales_paid': self._to_float(month_sales['paid']),
+                'sales_count': month_sales['count'] or 0,
+                'due_collection_payment_in': self._to_float(month_payment_in),
+                'purchases_total': self._to_float(month_purchases),
+                'expenses_total': self._to_float(month_expenses),
+            },
+            'balances': {
+                'customer_total_due': self._to_float(customer_due_total),
+                'customer_total_advance': self._to_float(customer_advance_total),
+                'supplier_total_due': self._to_float(supplier_due_total),
+                'unsettled_hawlat_total': self._to_float(unsettled_hawlat_total),
+                'banks': banks,
+                'top_due_customers': top_due_customers,
+                'upcoming_pending_cheques': pending_cheques,
+            },
+            'inventory': {
+                'total_products': total_products,
+                'out_of_stock_count': out_of_stock_count,
+                'low_stock_count': low_stock_count,
+                'low_stock_items': low_stock_items,
+            },
+            'matched_products': matched_products,
+            'matched_parties': matched_parties,
+        }
+
+        if can_see_cost_data:
+            stock_value = sum(
+                self._to_float(p.stock) * self._to_float(p.purchase_price)
+                for p in prod_base.only('stock', 'purchase_price')
+                if p.stock and p.stock > 0
+            )
+            payload['inventory']['estimated_stock_value'] = round(stock_value, 2)
+
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+def _generate_portal_password():
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return 'HTS' + ''.join(secrets.choice(alphabet) for _ in range(5))
+
+
+def _send_portal_credentials_email_async(to_email, party_name, portal_label, shop_name, password=None, is_existing_account=False):
+    def _worker():
+        try:
+            safe_name = html.escape(party_name or 'সম্মানিত গ্রাহক')
+            safe_shop = html.escape(shop_name or 'HTS GHOR')
+            safe_portal = html.escape(portal_label)
+            safe_email = html.escape(to_email)
+
+            if password:
+                safe_pass = html.escape(password)
+                subject = f'{shop_name} — আপনার {portal_label} লগইন তথ্য (HTS GHOR)'
+                plain_msg = (
+                    f'প্রিয় {party_name},\n\n'
+                    f'{shop_name}-এর {portal_label} অ্যাকাউন্ট তৈরি করা হয়েছে।\n'
+                    f'আপনার লগইন তথ্য:\n'
+                    f'জিমেইল: {to_email}\n'
+                    f'পাসওয়ার্ড: {password}\n\n'
+                    f'লগইন করার পর প্রোফাইল থেকে যেকোনো সময় পাসওয়ার্ড পরিবর্তন করে নিতে পারবেন।\n'
+                    f'ধন্যবাদ,\n{shop_name} (HTS GHOR)'
+                )
+                html_msg = (
+                    f'<div style="font-family:Segoe UI,Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e6dcc8;border-radius:16px;background:#ffffff;color:#2e2316;">'
+                    f'<h2 style="margin:0 0 8px;color:#0f293a;">{safe_shop}</h2>'
+                    f'<p style="margin:0 0 16px;font-size:13px;color:#9a741c;font-weight:bold;">{safe_portal} অ্যাক্সেস</p>'
+                    f'<p style="font-size:14px;line-height:1.6;">প্রিয় <strong>{safe_name}</strong>,<br/>'
+                    f'{safe_shop}-এর <strong>{safe_portal}</strong>-এ আপনার অ্যাকাউন্ট চালু করা হয়েছে। নিচের তথ্য দিয়ে আপনি সরাসরি লগইন করে আপনার হিসাব, চালান ও লেজার দেখতে পারবেন:</p>'
+                    f'<div style="background:#faf8f5;border:1px solid #e6dcc8;border-radius:12px;padding:16px;margin:16px 0;">'
+                    f'<p style="margin:0 0 8px;font-size:14px;"><strong>জিমেইল (Login ID):</strong> {safe_email}</p>'
+                    f'<p style="margin:0;font-size:16px;"><strong>পাসওয়ার্ড:</strong> <span style="background:#0f293a;color:#fde68a;padding:4px 10px;border-radius:6px;letter-spacing:1px;font-family:monospace;">{safe_pass}</span></p>'
+                    f'</div>'
+                    f'<p style="font-size:13px;color:#5c4c3a;">নিরাপত্তার জন্য লগইন করার পর পোর্টাল থেকেই নিজের পছন্দের পাসওয়ার্ড সেট করে নিতে পারবেন।</p>'
+                    f'<hr style="border:none;border-top:1px solid #eee;margin:18px 0;"/>'
+                    f'<p style="font-size:12px;color:#8c7a65;margin:0;">Powered by HTS GHOR ERP</p>'
+                    f'</div>'
+                )
+            else:
+                subject = f'{shop_name} — আপনার {portal_label} যুক্ত করা হয়েছে (HTS GHOR)'
+                plain_msg = (
+                    f'প্রিয় {party_name},\n\n'
+                    f'আপনার বিদ্যমান HTS GHOR অ্যাকাউন্ট ({to_email})-এর সাথে {shop_name}-এর {portal_label} যুক্ত করা হয়েছে। '
+                    f'আপনার আগের পাসওয়ার্ড দিয়েই লগইন করে হিসাব দেখতে পারবেন।\n\nধন্যবাদ,\n{shop_name}'
+                )
+                html_msg = (
+                    f'<div style="font-family:Segoe UI,Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e6dcc8;border-radius:16px;background:#ffffff;color:#2e2316;">'
+                    f'<h2 style="margin:0 0 8px;color:#0f293a;">{safe_shop}</h2>'
+                    f'<p style="font-size:14px;line-height:1.6;">প্রিয় <strong>{safe_name}</strong>,<br/>'
+                    f'আপনার বিদ্যমান HTS GHOR অ্যাকাউন্ট (<strong>{safe_email}</strong>)-এর সাথে <strong>{safe_shop}</strong>-এর {safe_portal} যুক্ত করা হয়েছে। আপনার আগের পাসওয়ার্ড দিয়েই লগইন করে হিসাব দেখতে পারবেন।</p>'
+                    f'<p style="font-size:12px;color:#8c7a65;margin-top:16px;">Powered by HTS GHOR ERP</p>'
+                    f'</div>'
+                )
+
+            _send_transactional_email(to_email, subject, plain_msg, html_msg)
+        except Exception as exc:
+            logger.warning('Portal credential email failed for %s: %s', to_email, exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _provision_party_portal_account(party, force_reset=False):
+    """
+    Automatically provisions a read-only customer/engineer portal User account when a Party
+    has an email address, and emails the auto-generated password.
+    Never modifies or resets existing ERP staff/admin/manager/developer accounts.
+    """
+    if not party or party.party_type not in ('customer', 'both', 'engineer'):
+        return {'ok': False, 'message': 'এই পার্টির জন্য পোর্টাল প্রযোজ্য নয়।'}
+
+    email = (party.email or '').strip().lower()
+    if not email or '@' not in email:
+        return {'ok': False, 'message': 'বৈধ ইমেইল পাওয়া যায়নি।'}
+
+    target_role = 'engineer' if party.party_type == 'engineer' else 'customer'
+    portal_label = 'ইঞ্জিনিয়ার পোর্টাল' if target_role == 'engineer' else 'কাস্টমার পোর্টাল'
+
+    shop = party.shop
+    shop_settings = ShopSettings.objects.filter(shop=shop).first() if shop else None
+    shop_name = (shop_settings.business_name if shop_settings and shop_settings.business_name else (shop.name if shop else 'HTS GHOR'))
+
+    existing_user = User.objects.filter(email__iexact=email).first()
+
+    if existing_user:
+        existing_role = get_user_role(existing_user)
+        # Never touch existing ERP internal accounts (developer/admin/manager/staff)
+        if existing_role not in ('customer', 'engineer'):
+            return {
+                'ok': False,
+                'message': 'এই জিমেইলটি ইতিমধ্যে একটি ERP অ্যাডমিন/স্টাফ অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।',
+            }
+
+        if force_reset:
+            raw_password = _generate_portal_password()
+            existing_user.set_password(raw_password)
+            existing_user.is_active = True
+            existing_user.save(update_fields=['password', 'is_active'])
+            profile, _ = UserProfile.objects.get_or_create(user=existing_user)
+            profile.is_active = True
+            if not profile.full_name:
+                profile.full_name = party.name
+            profile.save(update_fields=['is_active', 'full_name'])
+            _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
+            return {'ok': True, 'message': f'{email}-এ নতুন পোর্টাল পাসওয়ার্ড পাঠানো হয়েছে।'}
+
+        _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=None, is_existing_account=True)
+        return {'ok': True, 'message': f'{email}-এ পোর্টাল নোটিফিকেশন পাঠানো হয়েছে।'}
+
+    # Create brand new portal user with auto-generated password
+    raw_password = _generate_portal_password()
+    base_username = email[:140]
+    username = base_username
+    suffix = 1
+    while User.objects.filter(username__iexact=username).exists():
+        username = f'{base_username[:130]}_{suffix}'
+        suffix += 1
+
+    new_user = User.objects.create_user(
+        username=username,
+        email=email,
+        password=raw_password,
+        first_name=(party.name or '')[:30],
+    )
+    profile, _ = UserProfile.objects.get_or_create(user=new_user)
+    profile.role = target_role
+    profile.shop = shop
+    profile.full_name = party.name
+    profile.phone = party.phone
+    profile.is_active = True
+    profile.save()
+
+    _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
+    return {'ok': True, 'message': f'{email}-এ অটো-জেনারেটেড পাসওয়ার্ড পাঠানো হয়েছে।'}
+
+
+class PortalMeView(APIView):
+    """
+    Dedicated read-only Customer & Engineer Portal endpoint.
+    Strictly scoped to Party records matching the authenticated user's email.
+    Never exposes shop purchase costs, profit margins, bank balances, or other parties' data.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    BN_MONTHS = {
+        1: 'জানু', 2: 'ফেব্রু', 3: 'মার্চ', 4: 'এপ্রিল',
+        5: 'মে', 6: 'জুন', 7: 'জুলাই', 8: 'আগস্ট',
+        9: 'সেপ্টে', 10: 'অক্টো', 11: 'নভে', 12: 'ডিসে',
+    }
+
+    def _to_float(self, val):
+        try:
+            return round(float(val or 0), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _parse_json_meta(self, raw_text):
+        if not raw_text:
+            return {}
+        import json as _json
+        try:
+            parsed = _json.loads(raw_text)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _safe_note(self, raw_text):
+        if not raw_text:
+            return ''
+        trimmed = raw_text.strip()
+        if trimmed.startswith('{') or trimmed.startswith('['):
+            return ''
+        return trimmed
+
+    def _classify_material(self, product_name, unit, quantity):
+        name_l = (product_name or '').lower()
+        unit_l = (unit or '').lower()
+        qty = self._to_float(quantity)
+        # Cement detection
+        if 'বস্তা' in unit_l or 'bag' in unit_l or 'সিমেন্ট' in name_l or 'cement' in name_l:
+            return ('cement', qty)
+        # Rod detection
+        if (
+            'কেজি' in unit_l or 'kg' in unit_l or 'টন' in unit_l or 'ton' in unit_l
+            or 'রড' in name_l or 'rod' in name_l or 'bsrm' in name_l or 'aks' in name_l
+            or 'ksrm' in name_l or 'gsrm' in name_l or 'steel' in name_l or 'mm' in name_l
+        ):
+            if 'টন' in unit_l or 'ton' in unit_l:
+                return ('rod', round(qty * 1000.0, 2))
+            return ('rod', qty)
+        return ('other', qty)
+
+    def _last_six_month_keys(self):
+        now = timezone.localtime(timezone.now())
+        y, m = now.year, now.month
+        keys = []
+        for _ in range(6):
+            keys.append((y, m))
+            m -= 1
+            if m == 0:
+                m = 12
+                y -= 1
+        keys.reverse()
+        return [
+            (f'{yr:04d}-{mo:02d}', f'{self.BN_MONTHS.get(mo, str(mo))} {str(yr)[2:]}')
+            for yr, mo in keys
+        ]
+
+    def get(self, request):
+        user = request.user
+        email = (user.email or '').strip().lower()
+        if not email:
+            return Response({'profiles': [], 'email': ''}, status=status.HTTP_200_OK)
+
+        parties = (
+            Party.objects.filter(email__iexact=email, party_type__in=['customer', 'both', 'engineer'])
+            .select_related('shop')
+            .prefetch_related('sites')
+            .order_by('-created_at')
+        )
+
+        month_slots = self._last_six_month_keys()
+        profiles_payload = []
+
+        for party in parties:
+            shop = party.shop
+            if shop and not shop.is_active:
+                continue
+
+            shop_settings = ShopSettings.objects.filter(shop=shop).first() if shop else None
+            # Public payment accounts only (never expose balance)
+            bank_accounts = []
+            if shop:
+                for b in Bank.objects.filter(shop=shop).order_by('id'):
+                    if b.account_number or b.bank_name or b.name:
+                        bank_accounts.append({
+                            'name': b.name or '',
+                            'bank_name': b.bank_name or '',
+                            'account_number': b.account_number or '',
+                            'branch': b.branch or '',
+                        })
+
+            shop_info = {
+                'id': shop.id if shop else None,
+                'business_name': (shop_settings.business_name if shop_settings and shop_settings.business_name else (shop.name if shop else 'HTS GHOR')),
+                'phone': (shop_settings.phone if shop_settings else ''),
+                'address': (shop_settings.address if shop_settings else ''),
+                'logo_url': (shop_settings.logo_url if shop_settings else None),
+                'currency': (shop_settings.currency if shop_settings and shop_settings.currency else '৳'),
+                'receipt_footer': (shop_settings.receipt_footer if shop_settings and shop_settings.receipt_footer else 'ধন্যবাদ, আবার আসবেন!'),
+                'bank_accounts': bank_accounts,
+            }
+
+            if party.party_type == 'engineer':
+                # Engineer Portal Profile
+                note_meta = self._parse_json_meta(party.note)
+                rod_rate = self._to_float(note_meta.get('rodCommissionRate'))
+                cement_rate = self._to_float(note_meta.get('cementCommissionRate'))
+
+                sales_qs = (
+                    Transaction.objects.filter(shop=shop, transaction_type='sale')
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .exclude(notes__contains='isHistoricalLedger')
+                    .order_by('-created_at')
+                )
+
+                commission_entries = []
+                total_earned = 0.0
+                total_rod_kg = 0.0
+                total_cement_bags = 0.0
+                monthly_map = {
+                    mk: {'month': mk, 'label': lbl, 'commission': 0.0, 'payout': 0.0, 'rod_kg': 0.0, 'cement_bags': 0.0}
+                    for mk, lbl in month_slots
+                }
+                client_map = {}
+                unique_clients = set()
+                unique_sites = set()
+
+                for tx in sales_qs:
+                    meta = self._parse_json_meta(tx.notes)
+                    eng_id = meta.get('engineerId') or meta.get('selectedEngineerId')
+                    if eng_id is None or str(eng_id) != str(party.id):
+                        continue
+                    comm = self._to_float(meta.get('engineerTotalCommission'))
+                    r_kg = self._to_float(meta.get('engineerRodKg'))
+                    r_rate = self._to_float(meta.get('engineerRodRate'))
+                    c_bag = self._to_float(meta.get('engineerCementBags'))
+                    c_rate = self._to_float(meta.get('engineerCementRate'))
+                    if comm <= 0:
+                        comm = round((r_kg * r_rate) + (c_bag * c_rate), 2)
+
+                    total_earned = round(total_earned + comm, 2)
+                    total_rod_kg = round(total_rod_kg + r_kg, 2)
+                    total_cement_bags = round(total_cement_bags + c_bag, 2)
+
+                    local_dt = timezone.localtime(tx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        monthly_map[mk]['commission'] = round(monthly_map[mk]['commission'] + comm, 2)
+                        monthly_map[mk]['rod_kg'] = round(monthly_map[mk]['rod_kg'] + r_kg, 2)
+                        monthly_map[mk]['cement_bags'] = round(monthly_map[mk]['cement_bags'] + c_bag, 2)
+
+                    cust_name = (tx.party_name or (tx.party.name if tx.party else '') or 'সাধারণ গ্রাহক').strip()
+                    s_name = (tx.site_name or '').strip()
+                    unique_clients.add(cust_name)
+                    if s_name:
+                        unique_sites.add(f'{cust_name}::{s_name}')
+
+                    ckey = (cust_name, s_name)
+                    if ckey not in client_map:
+                        client_map[ckey] = {
+                            'customer_name': cust_name,
+                            'site_name': s_name,
+                            'sales_count': 0,
+                            'rod_kg': 0.0,
+                            'cement_bags': 0.0,
+                            'commission': 0.0,
+                        }
+                    client_map[ckey]['sales_count'] += 1
+                    client_map[ckey]['rod_kg'] = round(client_map[ckey]['rod_kg'] + r_kg, 2)
+                    client_map[ckey]['cement_bags'] = round(client_map[ckey]['cement_bags'] + c_bag, 2)
+                    client_map[ckey]['commission'] = round(client_map[ckey]['commission'] + comm, 2)
+
+                    commission_entries.append({
+                        'id': tx.id,
+                        'invoice_no': tx.invoice_no,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'customer_name': cust_name,
+                        'site_name': s_name,
+                        'rod_kg': r_kg,
+                        'rod_rate': r_rate,
+                        'cement_bags': c_bag,
+                        'cement_rate': c_rate,
+                        'commission': comm,
+                    })
+
+                payout_qs = (
+                    Transaction.objects.filter(shop=shop, party=party, transaction_type='payment_out')
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .order_by('-created_at')
+                )
+                payouts = []
+                total_paid = 0.0
+                for ptx in payout_qs:
+                    amt = self._to_float(ptx.paid_amount or ptx.total_amount)
+                    total_paid = round(total_paid + amt, 2)
+                    local_dt = timezone.localtime(ptx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        monthly_map[mk]['payout'] = round(monthly_map[mk]['payout'] + amt, 2)
+                    payouts.append({
+                        'id': ptx.id,
+                        'invoice_no': ptx.invoice_no,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'amount': amt,
+                        'payment_method': ptx.payment_method,
+                        'note': self._safe_note(ptx.notes),
+                    })
+
+                client_breakdown = sorted(
+                    client_map.values(),
+                    key=lambda x: x['commission'],
+                    reverse=True,
+                )
+
+                profiles_payload.append({
+                    'portal_type': 'engineer',
+                    'party_id': party.id,
+                    'name': party.name,
+                    'phone': party.phone,
+                    'email': party.email,
+                    'address': party.address or '',
+                    'shop': shop_info,
+                    'summary': {
+                        'rod_commission_rate': rod_rate,
+                        'cement_commission_rate': cement_rate,
+                        'total_commission_earned': round(total_earned, 2),
+                        'total_commission_paid': round(total_paid, 2),
+                        'commission_due': round(total_earned - total_paid, 2),
+                        'total_rod_kg': round(total_rod_kg, 2),
+                        'total_cement_bags': round(total_cement_bags, 2),
+                        'total_referred_sales_count': len(commission_entries),
+                        'active_clients_count': len(unique_clients),
+                        'active_sites_count': len(unique_sites),
+                    },
+                    'monthly_trend': [monthly_map[mk] for mk, _ in month_slots],
+                    'client_breakdown': client_breakdown[:30],
+                    'commission_entries': commission_entries[:150],
+                    'payouts': payouts[:150],
+                })
+            else:
+                # Customer Portal Profile
+                site_map = {}
+                sites = []
+                for s in party.sites.all():
+                    site_obj = {
+                        'id': s.id,
+                        'name': s.name,
+                        'address': s.address,
+                        'contact_person': s.contact_person,
+                        'contact_phone': s.contact_phone,
+                    }
+                    sites.append(site_obj)
+                    site_map[s.id] = {
+                        **site_obj,
+                        'total_sales': 0.0,
+                        'total_paid': 0.0,
+                        'total_due': 0.0,
+                        'tx_count': 0,
+                        'rod_kg': 0.0,
+                        'cement_bags': 0.0,
+                    }
+
+                tx_qs = (
+                    Transaction.objects.filter(
+                        shop=shop,
+                        party=party,
+                        transaction_type__in=['sale', 'sale_return', 'payment_in'],
+                    )
+                    .exclude(status__in=['pending', 'draft', 'cancelled', 'rejected'])
+                    .prefetch_related('items')
+                    .order_by('-created_at')
+                )
+
+                transactions_list = []
+                pending_cheques = []
+                total_paid_sum = 0.0
+                total_rod_kg = 0.0
+                total_cement_bags = 0.0
+                total_other_items = 0
+                total_invoices = 0
+                monthly_map = {
+                    mk: {'month': mk, 'label': lbl, 'sales': 0.0, 'paid': 0.0}
+                    for mk, lbl in month_slots
+                }
+
+                # Walk newest -> oldest so the latest row's running_balance equals party.total_due
+                running_due = self._to_float(party.total_due)
+
+                for tx in tx_qs[:150]:
+                    t_total = self._to_float(tx.total_amount)
+                    t_paid = self._to_float(tx.paid_amount)
+                    t_due = self._to_float(tx.due_amount)
+
+                    if tx.transaction_type in ('sale', 'payment_in'):
+                        total_paid_sum = round(total_paid_sum + t_paid, 2)
+
+                    local_dt = timezone.localtime(tx.created_at)
+                    mk = local_dt.strftime('%Y-%m')
+                    if mk in monthly_map:
+                        if tx.transaction_type == 'sale':
+                            monthly_map[mk]['sales'] = round(monthly_map[mk]['sales'] + t_total, 2)
+                            monthly_map[mk]['paid'] = round(monthly_map[mk]['paid'] + t_paid, 2)
+                        elif tx.transaction_type == 'payment_in':
+                            monthly_map[mk]['paid'] = round(monthly_map[mk]['paid'] + t_paid, 2)
+
+                    items_list = []
+                    tx_rod_kg = 0.0
+                    tx_cement_bags = 0.0
+                    for it in tx.items.all():
+                        q = self._to_float(it.quantity)
+                        items_list.append({
+                            'product_name': it.product_name,
+                            'quantity': q,
+                            'unit': it.unit,
+                            'price': self._to_float(it.price),
+                            'total': self._to_float(it.total),
+                        })
+                        if tx.transaction_type == 'sale':
+                            kind, val = self._classify_material(it.product_name, it.unit, q)
+                            if kind == 'rod':
+                                tx_rod_kg = round(tx_rod_kg + val, 2)
+                            elif kind == 'cement':
+                                tx_cement_bags = round(tx_cement_bags + val, 2)
+                            else:
+                                total_other_items += 1
+
+                    if tx.transaction_type == 'sale':
+                        total_invoices += 1
+                        total_rod_kg = round(total_rod_kg + tx_rod_kg, 2)
+                        total_cement_bags = round(total_cement_bags + tx_cement_bags, 2)
+
+                    # Site-wise aggregation
+                    if tx.customer_site_id and tx.customer_site_id in site_map:
+                        sm = site_map[tx.customer_site_id]
+                        sm['tx_count'] += 1
+                        if tx.transaction_type == 'sale':
+                            sm['total_sales'] = round(sm['total_sales'] + t_total, 2)
+                            sm['total_paid'] = round(sm['total_paid'] + t_paid, 2)
+                            sm['total_due'] = round(sm['total_due'] + t_due, 2)
+                            sm['rod_kg'] = round(sm['rod_kg'] + tx_rod_kg, 2)
+                            sm['cement_bags'] = round(sm['cement_bags'] + tx_cement_bags, 2)
+                        elif tx.transaction_type == 'payment_in':
+                            sm['total_paid'] = round(sm['total_paid'] + t_paid, 2)
+                            sm['total_due'] = round(max(0.0, sm['total_due'] - t_paid), 2)
+
+                    row_running_balance = round(running_due, 2)
+                    # Compute running_due before this transaction for the next (older) row
+                    if tx.transaction_type == 'sale':
+                        running_due = round(running_due - (t_total - t_paid), 2)
+                    elif tx.transaction_type == 'payment_in':
+                        running_due = round(running_due + t_paid, 2)
+                    elif tx.transaction_type == 'sale_return':
+                        running_due = round(running_due + (t_total - t_paid), 2)
+
+                    tx_entry = {
+                        'id': tx.id,
+                        'invoice_no': tx.invoice_no,
+                        'transaction_type': tx.transaction_type,
+                        'date': local_dt.strftime('%Y-%m-%d'),
+                        'site_id': tx.customer_site_id,
+                        'site_name': tx.site_name or (tx.customer_site.name if tx.customer_site else ''),
+                        'site_address': tx.site_address or (tx.customer_site.address if tx.customer_site else ''),
+                        'subtotal': self._to_float(tx.subtotal),
+                        'discount': self._to_float(tx.discount),
+                        'total_amount': t_total,
+                        'paid_amount': t_paid,
+                        'due_amount': t_due,
+                        'running_balance': row_running_balance,
+                        'payment_method': tx.payment_method,
+                        'cheque_number': tx.cheque_number,
+                        'cheque_bank': tx.cheque_bank,
+                        'cheque_due_date': str(tx.cheque_due_date) if tx.cheque_due_date else None,
+                        'cheque_status': tx.cheque_status if tx.payment_method == 'cheque' else None,
+                        'note': self._safe_note(tx.notes),
+                        'items': items_list,
+                    }
+                    transactions_list.append(tx_entry)
+
+                    if tx.payment_method == 'cheque' and tx.cheque_status == 'pending':
+                        pending_cheques.append({
+                            'invoice_no': tx.invoice_no,
+                            'amount': self._to_float(tx.paid_amount or tx.total_amount),
+                            'cheque_number': tx.cheque_number or '',
+                            'cheque_bank': tx.cheque_bank or '',
+                            'due_date': str(tx.cheque_due_date) if tx.cheque_due_date else None,
+                        })
+
+                profiles_payload.append({
+                    'portal_type': 'customer',
+                    'party_id': party.id,
+                    'name': party.name,
+                    'business_name': party.business_name or '',
+                    'phone': party.phone,
+                    'email': party.email,
+                    'address': party.address or '',
+                    'shop': shop_info,
+                    'summary': {
+                        'total_sales': self._to_float(party.total_sales),
+                        'total_paid': round(total_paid_sum, 2),
+                        'total_due': self._to_float(party.total_due),
+                        'advance_balance': self._to_float(party.advance_balance),
+                        'credit_limit': self._to_float(party.credit_limit),
+                    },
+                    'material_summary': {
+                        'total_rod_kg': round(total_rod_kg, 2),
+                        'total_cement_bags': round(total_cement_bags, 2),
+                        'total_other_items': total_other_items,
+                        'total_invoices': total_invoices,
+                    },
+                    'monthly_trend': [monthly_map[mk] for mk, _ in month_slots],
+                    'sites': sites,
+                    'site_summaries': list(site_map.values()),
+                    'transactions': transactions_list,
+                    'pending_cheques': pending_cheques,
+                })
+
+        return Response({
+            'email': email,
+            'role': get_user_role(user),
+            'profiles': profiles_payload,
+        }, status=status.HTTP_200_OK)
 

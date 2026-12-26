@@ -339,6 +339,8 @@ class UserProfile(models.Model):
         ('admin', 'অ্যাডমিন (Admin - All Operations Except Invoice Edit/Delete)'),
         ('manager', 'ম্যানেজার (Manager - Sales, Purchases & Transactions)'),
         ('staff', 'স্টাফ (Staff - View Only)'),
+        ('customer', 'গ্রাহক (Customer Portal - Read Only)'),
+        ('engineer', 'ইঞ্জিনিয়ার (Engineer Portal - Read Only)'),
     ]
 
     shop = models.ForeignKey(TenantShop, on_delete=models.SET_NULL, null=True, blank=True, related_name='users')
@@ -364,6 +366,10 @@ class UserProfile(models.Model):
             return '💼 ম্যানেজার (বিক্রয় ও লেনদেন এন্ট্রি ক্ষমতা)'
         elif self.role == 'staff':
             return '👔 স্টাফ (শুধুমাত্র দেখার অনুমতি)'
+        elif self.role == 'customer':
+            return '👤 গ্রাহক (কাস্টমার পোর্টাল)'
+        elif self.role == 'engineer':
+            return '👷 ইঞ্জিনিয়ার (ইঞ্জিনিয়ার পোর্টাল)'
         return self.role
 
 
