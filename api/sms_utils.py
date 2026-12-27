@@ -3,8 +3,20 @@ import threading
 import urllib.parse
 import urllib.request
 from .models import ShopSettings
+from .i18n import msg
 
 BN_TO_EN = str.maketrans('০১২৩৪৫৬৭৮৯', '0123456789')
+
+DEFAULT_BN_SMS_TEMPLATE = (
+    'প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। '
+    'পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, '
+    'মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
+)
+DEFAULT_EN_SMS_TEMPLATE = (
+    'Dear {customer_name}, Invoice #{invoice_no} has been created at {shop_name}. '
+    'Items: {items}. Bill: BDT {total}, Paid: BDT {paid}, Due: BDT {due}, '
+    'Total Due: BDT {total_due}. Thank you!'
+)
 
 
 def normalize_bd_phone(raw_phone: str | None) -> str:
@@ -23,11 +35,17 @@ def normalize_bd_phone(raw_phone: str | None) -> str:
     return digits
 
 
-def send_sms_via_gateway(settings: ShopSettings, phone: str, message: str) -> tuple[bool, str]:
+def send_sms_via_gateway(
+    settings: ShopSettings,
+    phone: str,
+    message: str,
+    lang: str | None = None,
+) -> tuple[bool, str]:
     """Send an SMS synchronously using the configured Bangladesh SMS gateway."""
+    resolved_lang = lang or getattr(settings, 'default_language', 'bn') or 'bn'
     normalized = normalize_bd_phone(phone)
     if not normalized or len(normalized) < 11:
-        return False, 'সঠিক মোবাইল নম্বর পাওয়া যায়নি।'
+        return False, msg(resolved_lang, 'সঠিক মোবাইল নম্বর পাওয়া যায়নি।', 'Valid mobile number not found.')
 
     provider = (settings.sms_provider or 'bulksmsbd').strip().lower()
     api_key = (settings.sms_api_key or '').strip()
@@ -35,7 +53,7 @@ def send_sms_via_gateway(settings: ShopSettings, phone: str, message: str) -> tu
     custom_url = (settings.sms_custom_url or '').strip()
 
     if provider != 'custom_webhook' and not api_key:
-        return False, 'SMS API Key সেট করা নেই।'
+        return False, msg(resolved_lang, 'SMS API Key সেট করা নেই।', 'SMS API Key is not configured.')
 
     try:
         if provider == 'bulksmsbd':
@@ -84,7 +102,11 @@ def send_sms_via_gateway(settings: ShopSettings, phone: str, message: str) -> tu
 
         elif provider == 'custom_webhook':
             if not custom_url:
-                return False, 'Custom SMS Webhook URL সেট করা নেই।'
+                return False, msg(
+                    resolved_lang,
+                    'Custom SMS Webhook URL সেট করা নেই।',
+                    'Custom SMS Webhook URL is not configured.',
+                )
             url = (
                 custom_url
                 .replace('{phone}', urllib.parse.quote(normalized))
@@ -97,16 +119,21 @@ def send_sms_via_gateway(settings: ShopSettings, phone: str, message: str) -> tu
                 body = resp.read().decode('utf-8', errors='ignore')
                 return True, body[:200]
 
-        return False, f'অজানা SMS প্রোভাইডার: {provider}'
+        return False, msg(
+            resolved_lang,
+            f'অজানা SMS প্রোভাইডার: {provider}',
+            f'Unknown SMS provider: {provider}',
+        )
     except Exception as exc:
         return False, str(exc)
 
 
-def format_invoice_items(transaction) -> str:
+def format_invoice_items(transaction, lang: str = 'bn') -> str:
     """Build a concise comma-separated summary of purchased items."""
+    fallback_item = msg(lang, 'পণ্য', 'Product')
     parts = []
     for item in transaction.items.all():
-        name = (item.product_name or (item.product.name if item.product else '') or 'পণ্য').strip()
+        name = (item.product_name or (item.product.name if item.product else '') or fallback_item).strip()
         qty_num = float(item.quantity or 0)
         qty_str = f'{int(qty_num)}' if qty_num.is_integer() else f'{qty_num:g}'
         unit = (item.unit or '').strip()
@@ -114,7 +141,7 @@ def format_invoice_items(transaction) -> str:
             parts.append(f'{name} ({qty_str} {unit})')
         else:
             parts.append(f'{name} ({qty_str})')
-    return ', '.join(parts) if parts else 'পণ্য'
+    return ', '.join(parts) if parts else fallback_item
 
 
 def get_party_total_due(transaction) -> float:
@@ -128,12 +155,13 @@ def get_party_total_due(transaction) -> float:
     return max(0.0, float(transaction.due_amount or 0))
 
 
-def format_invoice_sms(settings: ShopSettings, transaction) -> str:
+def format_invoice_sms(settings: ShopSettings, transaction, lang: str | None = None) -> str:
     """Format the SMS body for sale invoices or payment_in receipts."""
+    resolved_lang = lang or getattr(settings, 'default_language', 'bn') or 'bn'
     customer_name = (
         (transaction.party.name if transaction.party else None)
         or transaction.party_name
-        or 'সম্মানিত গ্রাহক'
+        or msg(resolved_lang, 'সম্মানিত গ্রাহক', 'Valued Customer')
     )
     shop_name = settings.business_name or 'HTS GHOR'
     invoice_no = str(transaction.invoice_no or transaction.id)
@@ -143,19 +171,24 @@ def format_invoice_sms(settings: ShopSettings, transaction) -> str:
     if transaction.transaction_type == 'payment_in':
         received_val = float(transaction.paid_amount or transaction.total_amount or 0)
         received_str = f'{received_val:,.0f}'
-        return (
+        return msg(
+            resolved_lang,
             f'প্রিয় {customer_name}, {shop_name}-এ আপনার {received_str} টাকা পেমেন্ট গ্রহণ করা হয়েছে '
-            f'(রসিদ #{invoice_no})। আপনার বর্তমান মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
+            f'(রসিদ #{invoice_no})। আপনার বর্তমান মোট বাকি: {total_due} টাকা। ধন্যবাদ!',
+            f'Dear {customer_name}, we received your payment of BDT {received_str} at {shop_name} '
+            f'(Receipt #{invoice_no}). Your current total due: BDT {total_due}. Thank you!',
         )
 
-    template = (
-        settings.sms_template
-        or 'প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
-    )
+    custom_tpl = (settings.sms_template or '').strip()
+    if resolved_lang == 'en' and (not custom_tpl or custom_tpl == DEFAULT_BN_SMS_TEMPLATE):
+        template = DEFAULT_EN_SMS_TEMPLATE
+    else:
+        template = custom_tpl or DEFAULT_BN_SMS_TEMPLATE
+
     total = f'{float(transaction.total_amount or 0):,.0f}'
     paid = f'{float(transaction.paid_amount or 0):,.0f}'
     due = f'{float(transaction.due_amount or 0):,.0f}'
-    items_summary = format_invoice_items(transaction)
+    items_summary = format_invoice_items(transaction, lang=resolved_lang)
 
     return (
         template
@@ -197,10 +230,11 @@ def send_invoice_sms_async(transaction) -> None:
         if not normalized or len(normalized) < 11:
             return
 
-        message = format_invoice_sms(settings, transaction)
+        lang = getattr(settings, 'default_language', 'bn') or 'bn'
+        message = format_invoice_sms(settings, transaction, lang=lang)
 
         def _worker():
-            send_sms_via_gateway(settings, normalized, message)
+            send_sms_via_gateway(settings, normalized, message, lang=lang)
 
         threading.Thread(target=_worker, daemon=True).start()
     except Exception:

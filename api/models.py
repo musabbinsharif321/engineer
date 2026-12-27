@@ -83,6 +83,16 @@ class ShopSettings(models.Model):
         default='প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
     )
     weighted_average_cost_enabled = models.BooleanField(default=True)
+    default_language = models.CharField(
+        max_length=10,
+        choices=[('bn', 'Bangla'), ('en', 'English')],
+        default='bn',
+    )
+    print_language = models.CharField(
+        max_length=15,
+        choices=[('follow_ui', 'Follow UI'), ('bn', 'Bangla'), ('en', 'English')],
+        default='follow_ui',
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -349,6 +359,11 @@ class UserProfile(models.Model):
     full_name = models.CharField(max_length=255, blank=True, null=True)
     phone = models.CharField(max_length=50, blank=True, null=True)
     avatar = models.TextField(blank=True, null=True)
+    preferred_language = models.CharField(
+        max_length=10,
+        choices=[('bn', 'Bangla'), ('en', 'English')],
+        default='bn',
+    )
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

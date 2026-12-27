@@ -610,3 +610,167 @@ class WeightedAverageCostAndAccountingTests(TestCase):
         self.assertEqual(TransactionSerializer(sale_on).data['profit'], 500.0)
         self.assertEqual(TransactionSerializer(sale_off).data['profit'], 350.0)
         self.assertEqual(prod.purchase_price, Decimal('525.79'))
+
+
+class DualLanguageApiTests(TestCase):
+    def setUp(self):
+        self.shop = TenantShop.objects.create(
+            name='Dual Lang Hardware',
+            plan_type='lifetime',
+            is_active=True,
+        )
+        self.settings = ShopSettings.objects.create(
+            shop=self.shop,
+            business_name='Dual Lang Hardware',
+            default_language='bn',
+            print_language='bn',
+        )
+        self.admin_user = User.objects.create_user(
+            username='i18n_admin',
+            email='i18n_admin@example.com',
+            password='password123',
+        )
+        admin_profile = UserProfile.objects.get(user=self.admin_user)
+        admin_profile.shop = self.shop
+        admin_profile.role = 'admin'
+        admin_profile.save()
+        self.admin_user.refresh_from_db()
+
+        self.manager_user = User.objects.create_user(
+            username='i18n_manager',
+            email='i18n_manager@example.com',
+            password='password123',
+        )
+        mgr_profile = UserProfile.objects.get(user=self.manager_user)
+        mgr_profile.shop = self.shop
+        mgr_profile.role = 'manager'
+        mgr_profile.save()
+        self.manager_user.refresh_from_db()
+
+    def test_login_and_me_respect_accept_language(self):
+        client = APIClient()
+        res_en = client.post(
+            '/api/auth/login/',
+            {'email': 'i18n_admin@example.com', 'password': 'wrongpassword'},
+            format='json',
+            HTTP_ACCEPT_LANGUAGE='en',
+        )
+        self.assertEqual(res_en.status_code, 401)
+        self.assertIn('Incorrect password', res_en.data['detail'])
+
+        res_bn = client.post(
+            '/api/auth/login/',
+            {'email': 'i18n_admin@example.com', 'password': 'wrongpassword'},
+            format='json',
+            HTTP_ACCEPT_LANGUAGE='bn',
+        )
+        self.assertEqual(res_bn.status_code, 401)
+        self.assertIn('পাসওয়ার্ড ভুল', res_bn.data['detail'])
+
+        client.force_authenticate(user=self.admin_user)
+        me_en = client.get('/api/auth/me/', HTTP_ACCEPT_LANGUAGE='en')
+        self.assertEqual(me_en.status_code, 200)
+        self.assertIn('Admin', me_en.data['role_badge'])
+
+        me_bn = client.get('/api/auth/me/', HTTP_ACCEPT_LANGUAGE='bn')
+        self.assertEqual(me_bn.status_code, 200)
+        self.assertIn('অ্যাডমিন', me_bn.data['role_badge'])
+
+    def test_permission_denied_and_stock_validation_respect_accept_language(self):
+        mgr_client = APIClient()
+        mgr_client.force_authenticate(user=self.manager_user)
+
+        res_en = mgr_client.patch(
+            f'/api/settings/{self.settings.id}/',
+            {'business_name': 'Blocked'},
+            format='json',
+            HTTP_ACCEPT_LANGUAGE='en',
+        )
+        self.assertEqual(res_en.status_code, 403)
+        self.assertIn('modify shop settings', res_en.data['detail'].lower())
+
+        res_bn = mgr_client.patch(
+            f'/api/settings/{self.settings.id}/',
+            {'business_name': 'Blocked'},
+            format='json',
+            HTTP_ACCEPT_LANGUAGE='bn',
+        )
+        self.assertEqual(res_bn.status_code, 403)
+        self.assertIn('সেটিংস পরিবর্তন', res_bn.data['detail'])
+
+        prod = Product.objects.create(
+            shop=self.shop,
+            name='BSRM 16mm',
+            category_name='রড',
+            unit='কেজি',
+            opening_stock=Decimal('5.00'),
+            stock=Decimal('5.00'),
+            purchase_price=Decimal('90.00'),
+            sell_price=Decimal('100.00'),
+        )
+        adm_client = APIClient()
+        adm_client.force_authenticate(user=self.admin_user)
+        tx_payload = {
+            'shop': self.shop.id,
+            'transaction_type': 'sale',
+            'status': 'completed',
+            'subtotal': '1000.00',
+            'total_amount': '1000.00',
+            'paid_amount': '1000.00',
+            'due_amount': '0.00',
+            'payment_method': 'cash',
+            'items': [{
+                'product': prod.id,
+                'product_name': prod.name,
+                'quantity': '10.00',
+                'price': '100.00',
+                'unit': 'কেজি',
+                'total': '1000.00',
+            }],
+        }
+        sale_en = adm_client.post('/api/transactions/', tx_payload, format='json', HTTP_ACCEPT_LANGUAGE='en')
+        self.assertEqual(sale_en.status_code, 400)
+        self.assertIn('Insufficient stock', str(sale_en.data))
+
+        sale_bn = adm_client.post('/api/transactions/', tx_payload, format='json', HTTP_ACCEPT_LANGUAGE='bn')
+        self.assertEqual(sale_bn.status_code, 400)
+        self.assertIn('স্টকে পর্যাপ্ত পণ্য নেই', str(sale_bn.data))
+
+    def test_cost_log_and_sms_support_dual_language(self):
+        from .sms_utils import format_invoice_sms
+
+        prod = Product.objects.create(
+            shop=self.shop,
+            name='AKS 12mm',
+            category_name='রড',
+            unit='কেজি',
+            opening_stock=Decimal('50.00'),
+            stock=Decimal('50.00'),
+            purchase_price=Decimal('92.00'),
+            sell_price=Decimal('98.00'),
+        )
+        log_en = generate_product_cost_log(prod, lang='en')
+        self.assertEqual(log_en['logs'][0]['transaction_type_label'], 'Opening Stock')
+        self.assertIn('Opening Stock', log_en['logs'][0]['formula'])
+
+        log_bn = generate_product_cost_log(prod, lang='bn')
+        self.assertEqual(log_bn['logs'][0]['transaction_type_label'], 'প্রারম্ভিক মজুদ (Opening Stock)')
+
+        tx = Transaction.objects.create(
+            shop=self.shop,
+            invoice_no='INV-I18N-1',
+            party_name='Karim Builders',
+            transaction_type='sale',
+            status='completed',
+            total_amount=Decimal('5000.00'),
+            paid_amount=Decimal('3000.00'),
+            due_amount=Decimal('2000.00'),
+            payment_method='cash',
+        )
+        sms_en = format_invoice_sms(self.settings, tx, lang='en')
+        self.assertIn('Invoice #INV-I18N-1', sms_en)
+        self.assertIn('Thank you', sms_en)
+
+        sms_bn = format_invoice_sms(self.settings, tx, lang='bn')
+        self.assertIn('INV-I18N-1', sms_bn)
+        self.assertIn('ধন্যবাদ', sms_bn)

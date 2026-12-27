@@ -23,6 +23,7 @@ import threading
 logger = logging.getLogger(__name__)
 
 from .permissions import RoleBasedAccessPermission, IsAdminUserOnly, get_user_role
+from .i18n import get_request_lang, msg, rmsg
 from .models import (
     TenantShop,
     ShopSettings,
@@ -122,21 +123,26 @@ class ShopSettingsViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=['post'], url_path='test-sms')
     def test_sms(self, request):
         from .sms_utils import send_sms_via_gateway
+        lang = get_request_lang(request)
         role = get_user_role(request.user)
         if role not in ['admin', 'developer']:
-            return Response({'detail': 'শুধুমাত্র অ্যাডমিন বা ডেভেলপার টেস্ট SMS পাঠাতে পারবেন।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response(
+                {'detail': msg(lang, 'শুধুমাত্র অ্যাডমিন বা ডেভেলপার টেস্ট SMS পাঠাতে পারবেন।', 'Only Admin or Developer can send a test SMS.')},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         phone = (request.data.get('phone') or '').strip()
-        message = (request.data.get('message') or 'HTS GHOR ERP থেকে টেস্ট SMS সফলভাবে পাঠানো হয়েছে।').strip()
+        default_msg = msg(lang, 'HTS GHOR ERP থেকে টেস্ট SMS সফলভাবে পাঠানো হয়েছে।', 'Test SMS sent successfully from HTS GHOR ERP.')
+        message = (request.data.get('message') or default_msg).strip()
         shop = get_request_shop(request)
         settings_obj = (
             ShopSettings.objects.filter(shop=shop).first()
             if shop is not None
             else ShopSettings.objects.first()
         ) or ShopSettings.objects.create(shop=shop)
-        ok, info = send_sms_via_gateway(settings_obj, phone, message)
+        ok, info = send_sms_via_gateway(settings_obj, phone, message, lang=lang)
         if ok:
-            return Response({'success': True, 'detail': 'টেস্ট SMS পাঠানো হয়েছে।', 'gateway_response': info})
+            return Response({'success': True, 'detail': msg(lang, 'টেস্ট SMS পাঠানো হয়েছে।', 'Test SMS sent successfully.'), 'gateway_response': info})
         return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
 
 class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
@@ -186,22 +192,23 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='resend-portal-credentials')
     def resend_portal_credentials(self, request, pk=None):
+        lang = get_request_lang(request)
         party = self.get_object()
         if party.party_type not in ('customer', 'both', 'engineer'):
             return Response(
-                {'detail': 'শুধুমাত্র কাস্টমার বা ইঞ্জিনিয়ারের জন্য পোর্টাল অ্যাক্সেস পাঠানো যায়।'},
+                {'detail': msg(lang, 'শুধুমাত্র কাস্টমার বা ইঞ্জিনিয়ারের জন্য পোর্টাল অ্যাক্সেস পাঠানো যায়।', 'Portal access can only be sent for customers or engineers.')},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         email = (party.email or '').strip()
         if not email or '@' not in email:
             return Response(
-                {'detail': 'এই প্রোফাইলে বৈধ জিমেইল (Email) যুক্ত নেই। আগে প্রোফাইল এডিট করে জিমেইল যোগ করুন।'},
+                {'detail': msg(lang, 'এই প্রোফাইলে বৈধ জিমেইল (Email) যুক্ত নেই। আগে প্রোফাইল এডিট করে জিমেইল যোগ করুন।', 'No valid email is linked to this profile. Please edit the profile and add an email first.')},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        result = _provision_party_portal_account(party, force_reset=True)
+        result = _provision_party_portal_account(party, force_reset=True, lang=lang)
         if not result.get('ok'):
-            return Response({'detail': result.get('message', 'পোর্টাল পাসওয়ার্ড পাঠানো যায়নি।')}, status=status.HTTP_400_BAD_REQUEST)
-        return Response({'detail': result.get('message', 'পোর্টাল লগইন তথ্য ইমেইলে পাঠানো হয়েছে।'), 'email': email}, status=status.HTTP_200_OK)
+            return Response({'detail': result.get('message', msg(lang, 'পোর্টাল পাসওয়ার্ড পাঠানো যায়নি।', 'Failed to send portal password.'))}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'detail': result.get('message', msg(lang, 'পোর্টাল লগইন তথ্য ইমেইলে পাঠানো হয়েছে।', 'Portal login credentials have been sent via email.')), 'email': email}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='bulk-import')
     def bulk_import(self, request):
@@ -221,7 +228,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                 business_name = str(item.get('business_name', '')).strip()
                 address = str(item.get('address', '')).strip()
                 if not name:
-                    errors.append(f"রো #{idx + 1}: কাস্টমার/সাপ্লায়ারের নাম প্রদান করা আবশ্যক।")
+                    errors.append(rmsg(request, f"রো #{idx + 1}: কাস্টমার/সাপ্লায়ারের নাম প্রদান করা আবশ্যক।", f"Row #{idx + 1}: Customer/Supplier name is required."))
                     continue
                 if not phone:
                     phone = f"01000{idx+1:06d}"
@@ -379,7 +386,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                                 total_sales=Decimal('0.00')
                             )
                         else:
-                            errors.append(f"রো #{idx + 1}: কাস্টমার চিহ্নিত করা যায়নি।")
+                            errors.append(rmsg(request, f"রো #{idx + 1}: কাস্টমার চিহ্নিত করা যায়নি।", f"Row #{idx + 1}: Could not identify customer."))
                             continue
 
                     affected_parties.add(party)
@@ -595,7 +602,7 @@ class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
                                 total_sales=Decimal('0.00')
                             )
                         else:
-                            errors.append(f"রো #{idx + 1}: কাস্টমার চিহ্নিত করা যায়নি।")
+                            errors.append(rmsg(request, f"রো #{idx + 1}: কাস্টমার চিহ্নিত করা যায়নি।", f"Row #{idx + 1}: Could not identify customer."))
                             continue
 
                     affected_parties.add(party)
@@ -847,17 +854,21 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='cost_logs')
     def cost_logs(self, request):
+        lang = get_request_lang(request)
         scoped_qs = self.get_queryset()
         product_id = request.query_params.get('product_id')
         if product_id:
             target_p = scoped_qs.filter(id=product_id).first()
-            data = generate_product_cost_log(target_p) if target_p else None
-            return Response(data if data else {'error': 'পণ্য খুঁজে পাওয়া যায়নি'}, status=status.HTTP_200_OK if data else status.HTTP_404_NOT_FOUND)
+            data = generate_product_cost_log(target_p, lang=lang) if target_p else None
+            return Response(
+                data if data else {'error': msg(lang, 'পণ্য খুঁজে পাওয়া যায়নি', 'Product not found.')},
+                status=status.HTTP_200_OK if data else status.HTTP_404_NOT_FOUND,
+            )
         
         # If no product_id specified, return logs for all products in this shop with transactions
         all_logs = []
         for p in scoped_qs.order_by('name'):
-            p_log = generate_product_cost_log(p)
+            p_log = generate_product_cost_log(p, lang=lang)
             if p_log and p_log['logs']:
                 all_logs.append(p_log)
         return Response(all_logs, status=status.HTTP_200_OK)
@@ -877,7 +888,7 @@ class ProductViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             for idx, item in enumerate(products_data):
                 name = str(item.get('name', '')).strip()
                 if not name:
-                    errors.append(f"রো #{idx + 1}: পণ্যের নাম প্রদান করা আবশ্যক।")
+                    errors.append(rmsg(request, f"রো #{idx + 1}: পণ্যের নাম প্রদান করা আবশ্যক।", f"Row #{idx + 1}: Product name is required."))
                     continue
 
                 category_name = str(item.get('category_name', '') or item.get('category', '') or '').strip()
@@ -1032,35 +1043,35 @@ class TransactionViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     def update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
         if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'detail': rmsg(request, 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।', 'Only Admin or Developer has permission to edit invoices or transactions.')}, status=status.HTTP_403_FORBIDDEN)
         return super().update(request, *args, **kwargs)
 
     def partial_update(self, request, *args, **kwargs):
         role = get_user_role(request.user)
         if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'detail': rmsg(request, 'ইনভয়েস বা লেনদেন সম্পাদনা (Edit) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।', 'Only Admin or Developer has permission to edit invoices or transactions.')}, status=status.HTTP_403_FORBIDDEN)
         return super().partial_update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
         role = get_user_role(request.user)
         if role != 'developer':
-            return Response({'detail': 'ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'detail': rmsg(request, 'ইনভয়েস বা লেনদেন মুছে ফেলার (Delete) অনুমতি শুধুমাত্র ডেভেলপার (Developer) এর রয়েছে।', 'Only Developer has permission to delete invoices or transactions.')}, status=status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
         role = get_user_role(request.user)
         if role not in ['admin', 'developer']:
-            return Response({'detail': 'ইনভয়েস অনুমোদন (Approve) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'detail': rmsg(request, 'ইনভয়েস অনুমোদন (Approve) করার অনুমতি শুধুমাত্র অ্যাডমিন (Admin) বা ডেভেলপার (Developer) এর রয়েছে।', 'Only Admin or Developer has permission to approve invoices.')}, status=status.HTTP_403_FORBIDDEN)
         
         instance = self.get_object()
         if instance.status in ['completed', 'approved']:
-            return Response({'detail': 'ইনভয়েসটি ইতিমধ্যে অনুমোদিত হয়েছে', 'status': instance.status}, status=status.HTTP_200_OK)
+            return Response({'detail': rmsg(request, 'ইনভয়েসটি ইতিমধ্যে অনুমোদিত হয়েছে', 'This invoice is already approved.'), 'status': instance.status}, status=status.HTTP_200_OK)
         
         serializer = self.get_serializer(instance, data={'status': 'approved'}, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        return Response({'detail': 'ইনভয়েস সফলভাবে অনুমোদন করা হয়েছে', 'data': serializer.data}, status=status.HTTP_200_OK)
+        return Response({'detail': rmsg(request, 'ইনভয়েস সফলভাবে অনুমোদন করা হয়েছে', 'Invoice approved successfully.'), 'data': serializer.data}, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
         shop = get_request_shop(self.request)
@@ -1159,7 +1170,7 @@ class ExpenseViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             for idx, item in enumerate(expenses_data):
                 title = str(item.get('title', '')).strip()
                 if not title:
-                    errors.append(f"রো #{idx + 1}: খরচের বিবরণ প্রদান করা আবশ্যক।")
+                    errors.append(rmsg(request, f"রো #{idx + 1}: খরচের বিবরণ প্রদান করা আবশ্যক।", f"Row #{idx + 1}: Expense description is required."))
                     continue
 
                 category_name = str(item.get('category_name', '') or item.get('category', 'সাধারণ খরচ') or 'সাধারণ খরচ').strip()
@@ -1333,7 +1344,7 @@ class LoginView(APIView):
         password = to_en_digits(raw_pass)
 
         if not identifier or not raw_pass:
-            return Response({'detail': 'আপনার অনুমোদিত জিমেইল (Gmail) এবং পাসওয়ার্ড প্রদান করুন।'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, 'আপনার অনুমোদিত জিমেইল (Gmail) এবং পাসওয়ার্ড প্রদান করুন।', 'Please provide your authorized email and password.')}, status=status.HTTP_400_BAD_REQUEST)
 
         # 1. Lookup by Email / Gmail
         user = User.objects.filter(email__iexact=identifier).first() or User.objects.filter(email__iexact=raw_id).first()
@@ -1351,28 +1362,36 @@ class LoginView(APIView):
         # If user does not exist or has no access in the system
         if not user:
             return Response({
-                'detail': 'এই জিমেইল অ্যাকাউন্টে প্রবেশের কোনো অনুমতি (অ্যাক্সেস) দেওয়া হয়নি। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করে অ্যাক্সেস নিন।'
+                'detail': rmsg(
+                    request,
+                    'এই জিমেইল অ্যাকাউন্টে প্রবেশের কোনো অনুমতি (অ্যাক্সেস) দেওয়া হয়নি। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করে অ্যাক্সেস নিন।',
+                    'This account does not have access permission. Please contact your administrator.',
+                )
             }, status=status.HTTP_403_FORBIDDEN)
 
         # If user account is deactivated / access revoked
         if not user.is_active or (hasattr(user, 'profile') and user.profile and not user.profile.is_active):
             return Response({
-                'detail': 'আপনার জিমেইল অ্যাকাউন্টটির অ্যাক্সেস বন্ধ/নিষ্ক্রিয় করা হয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।'
+                'detail': rmsg(
+                    request,
+                    'আপনার জিমেইল অ্যাকাউন্টটির অ্যাক্সেস বন্ধ/নিষ্ক্রিয় করা হয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।',
+                    'Your account access has been deactivated. Please contact your administrator.',
+                )
             }, status=status.HTTP_403_FORBIDDEN)
 
         # Check password correctness
         if not (user.check_password(raw_pass) or user.check_password(password)):
             return Response({
-                'detail': 'পাসওয়ার্ড ভুল হয়েছে! সঠিক পাসওয়ার্ড দিন।'
+                'detail': rmsg(request, 'পাসওয়ার্ড ভুল হয়েছে! সঠিক পাসওয়ার্ড দিন।', 'Incorrect password! Please enter the correct password.')
             }, status=status.HTTP_401_UNAUTHORIZED)
 
         token, _ = Token.objects.get_or_create(user=user)
         _send_login_alert_email_async(user, request)
-        serializer = UserSerializer(user)
+        serializer = UserSerializer(user, context={'request': request})
         return Response({
             'token': token.key,
             'user': serializer.data,
-            'message': 'সফলভাবে লগইন হয়েছে।'
+            'message': rmsg(request, 'সফলভাবে লগইন হয়েছে।', 'Logged in successfully.')
         }, status=status.HTTP_200_OK)
 
 
@@ -1380,7 +1399,7 @@ class MeView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        serializer = UserSerializer(request.user)
+        serializer = UserSerializer(request.user, context={'request': request})
         return Response(serializer.data)
 
     def patch(self, request):
@@ -1390,6 +1409,7 @@ class MeView(APIView):
         email = request.data.get('email')
         password = request.data.get('password')
         avatar = request.data.get('avatar')
+        preferred_language = request.data.get('preferred_language')
 
         if password and str(password).strip():
             user.set_password(str(password).strip())
@@ -1397,7 +1417,7 @@ class MeView(APIView):
         if email is not None:
             clean_email = str(email).strip().lower()
             if clean_email and User.objects.filter(email__iexact=clean_email).exclude(id=user.id).exists():
-                return Response({'detail': f"'{clean_email}' জিমেইলটি ইতিমধ্যে অন্য একাউন্টে ব্যবহৃত হচ্ছে।"}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'detail': rmsg(request, f"'{clean_email}' জিমেইলটি ইতিমধ্যে অন্য একাউন্টে ব্যবহৃত হচ্ছে।", f"'{clean_email}' is already used by another account.")}, status=status.HTTP_400_BAD_REQUEST)
             user.email = clean_email
 
         if full_name is not None:
@@ -1412,9 +1432,11 @@ class MeView(APIView):
             profile.phone = str(phone).strip()
         if avatar is not None:
             profile.avatar = avatar
+        if preferred_language in ('bn', 'en'):
+            profile.preferred_language = preferred_language
         profile.save()
 
-        return Response(UserSerializer(user).data, status=status.HTTP_200_OK)
+        return Response(UserSerializer(user, context={'request': request}).data, status=status.HTTP_200_OK)
 
     def put(self, request):
         return self.patch(request)
@@ -1430,7 +1452,7 @@ class LogoutView(APIView):
         except Exception:
             pass
         logout(request)
-        return Response({'message': 'সফলভাবে লগআউট হয়েছে।'}, status=status.HTTP_200_OK)
+        return Response({'message': rmsg(request, 'সফলভাবে লগআউট হয়েছে।', 'Logged out successfully.')}, status=status.HTTP_200_OK)
 
 
 class UserManagementViewSet(viewsets.ModelViewSet):
@@ -1470,14 +1492,14 @@ class UserManagementViewSet(viewsets.ModelViewSet):
             is_active = is_active.lower() in ('true', '1', 'yes')
 
         if not password:
-            return Response({'detail': 'পাসওয়ার্ড প্রদান করা আবশ্যক।'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, 'পাসওয়ার্ড প্রদান করা আবশ্যক।', 'Password is required.')}, status=status.HTTP_400_BAD_REQUEST)
 
         if not email and not username:
-            return Response({'detail': 'অনুমোদিত জিমেইল (Gmail) অথবা ইউজারনেম দিন।'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, 'অনুমোদিত জিমেইল (Gmail) অথবা ইউজারনেম দিন।', 'Please provide an authorized email or username.')}, status=status.HTTP_400_BAD_REQUEST)
 
         # Check unique email
         if email and User.objects.filter(email__iexact=email).exists():
-            return Response({'detail': f"'{email}' জিমেইলটি ইতিমধ্যে সিস্টেমে তালিকাভুক্ত রয়েছে।"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, f"'{email}' জিমেইলটি ইতিমধ্যে সিস্টেমে তালিকাভুক্ত রয়েছে।", f"'{email}' is already registered in the system.")}, status=status.HTTP_400_BAD_REQUEST)
 
         # Auto-generate username from email if not provided
         if not username and email:
@@ -1489,7 +1511,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
                 counter += 1
 
         if User.objects.filter(username__iexact=username).exists():
-            return Response({'detail': f"'{username}' ইউজারনেম ইতিমধ্যে ব্যবহার করা হয়েছে। অন্য নাম দিন।"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, f"'{username}' ইউজারনেম ইতিমধ্যে ব্যবহার করা হয়েছে। অন্য নাম দিন।", f"Username '{username}' is already taken. Please choose another.")}, status=status.HTTP_400_BAD_REQUEST)
 
         user = User.objects.create_user(
             username=username,
@@ -1530,7 +1552,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         profile.save()
         user.refresh_from_db()
 
-        return Response(UserSerializer(user).data, status=status.HTTP_201_CREATED)
+        return Response(UserSerializer(user, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
     def update(self, request, *args, **kwargs):
         user = self.get_object()
@@ -1548,7 +1570,7 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         if email is not None:
             email = email.strip().lower()
             if email and User.objects.filter(email__iexact=email).exclude(id=user.id).exists():
-                return Response({'detail': f"'{email}' জিমেইলটি ইতিমধ্যে অন্য ব্যবহারকারীর জন্য ব্যবহৃত হয়েছে।"}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'detail': rmsg(request, f"'{email}' জিমেইলটি ইতিমধ্যে অন্য ব্যবহারকারীর জন্য ব্যবহৃত হয়েছে।", f"'{email}' is already used by another user.")}, status=status.HTTP_400_BAD_REQUEST)
             user.email = email
 
         if full_name is not None:
@@ -1588,14 +1610,14 @@ class UserManagementViewSet(viewsets.ModelViewSet):
         profile.save()
         user.refresh_from_db()
 
-        return Response(UserSerializer(user).data, status=status.HTTP_200_OK)
+        return Response(UserSerializer(user, context={'request': request}).data, status=status.HTTP_200_OK)
 
     def destroy(self, request, *args, **kwargs):
         user = self.get_object()
         if user == request.user:
-            return Response({'detail': 'আপনি নিজের এডমিন একাউন্ট ডিলিট করতে পারবেন না।'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, 'আপনি নিজের এডমিন একাউন্ট ডিলিট করতে পারবেন না।', 'You cannot delete your own admin account.')}, status=status.HTTP_400_BAD_REQUEST)
         user.delete()
-        return Response({'detail': 'ব্যবহারকারী সফলভাবে মুছে ফেলা হয়েছে।'}, status=status.HTTP_204_NO_CONTENT)
+        return Response({'detail': rmsg(request, 'ব্যবহারকারী সফলভাবে মুছে ফেলা হয়েছে।', 'User deleted successfully.')}, status=status.HTTP_204_NO_CONTENT)
 
 
 def _send_transactional_email(to_email, subject, plain_msg, html_msg):
@@ -1835,15 +1857,16 @@ class SendRegistrationOTPView(APIView):
         email = str(request.data.get('email') or '').strip().lower()
         business_name = str(request.data.get('business_name') or '').strip() or 'HTS GHOR'
 
+        lang = get_request_lang(request)
         if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
             return Response(
-                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                {'detail': msg(lang, 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।', 'Please provide a valid email address.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if User.objects.filter(email__iexact=email).exists():
             return Response(
-                {'detail': f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।"},
+                {'detail': msg(lang, f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।", f"'{email}' is already registered. Please log in.")},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -1853,7 +1876,7 @@ class SendRegistrationOTPView(APIView):
             if elapsed < 60:
                 wait_sec = int(60 - elapsed) + 1
                 return Response(
-                    {'detail': f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', 'retry_after': wait_sec},
+                    {'detail': msg(lang, f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', f'Please wait {wait_sec} seconds before requesting a new OTP.'), 'retry_after': wait_sec},
                     status=status.HTTP_429_TOO_MANY_REQUESTS
                 )
 
@@ -1863,44 +1886,65 @@ class SendRegistrationOTPView(APIView):
         EmailOTP.objects.filter(email__iexact=email).delete()
         EmailOTP.objects.create(email=email, otp_code=otp_code, expires_at=expires_at)
 
-        subject = 'HTS GHOR - আপনার ইমেইল ভেরিফিকেশন OTP কোড'
-        plain_msg = (
-            f'আসসালামু আলাইকুম,\n\n'
-            f'"{business_name}" দোকান রেজিস্ট্রেশনের জন্য আপনার ৬ সংখ্যার OTP ভেরিফিকেশন কোড হলো: {otp_code}\n\n'
-            f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। অনুগ্রহ করে এই কোডটি অন্য কারো সাথে শেয়ার করবেন না।\n\n'
-            f'ধন্যবাদ,\nHTS GHOR টিম'
-        )
-        html_msg = (
-            '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
-            '<div style="text-align: center; margin-bottom: 16px;">'
-            '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
-            '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">ইমেইল ভেরিফিকেশন কোড</p>'
-            '</div>'
-            '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
-            f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;"><strong>{business_name}</strong> অ্যাকাউন্ট খোলার জন্য আপনার OTP কোড:</p>'
-            f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
-            '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। কারো সাথে শেয়ার করবেন না।</p>'
-            '</div></div>'
-        )
+        if lang == 'en':
+            subject = 'HTS GHOR - Your Email Verification OTP Code'
+            plain_msg = (
+                f'Hello,\n\n'
+                f'Your 6-digit OTP verification code for registering "{business_name}" is: {otp_code}\n\n'
+                f'This code is valid for 10 minutes. Please do not share it with anyone.\n\n'
+                f'Thanks,\nHTS GHOR Team'
+            )
+            html_msg = (
+                '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+                '<div style="text-align: center; margin-bottom: 16px;">'
+                '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+                '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">Email Verification Code</p>'
+                '</div>'
+                '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+                f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;">Your OTP code to open <strong>{business_name}</strong>:</p>'
+                f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+                '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">This code expires in <strong>10 minutes</strong>. Do not share it with anyone.</p>'
+                '</div></div>'
+            )
+        else:
+            subject = 'HTS GHOR - আপনার ইমেইল ভেরিফিকেশন OTP কোড'
+            plain_msg = (
+                f'আসসালামু আলাইকুম,\n\n'
+                f'"{business_name}" দোকান রেজিস্ট্রেশনের জন্য আপনার ৬ সংখ্যার OTP ভেরিফিকেশন কোড হলো: {otp_code}\n\n'
+                f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। অনুগ্রহ করে এই কোডটি অন্য কারো সাথে শেয়ার করবেন না।\n\n'
+                f'ধন্যবাদ,\nHTS GHOR টিম'
+            )
+            html_msg = (
+                '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+                '<div style="text-align: center; margin-bottom: 16px;">'
+                '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+                '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">ইমেইল ভেরিফিকেশন কোড</p>'
+                '</div>'
+                '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+                f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;"><strong>{business_name}</strong> অ্যাকাউন্ট খোলার জন্য আপনার OTP কোড:</p>'
+                f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+                '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। কারো সাথে শেয়ার করবেন না।</p>'
+                '</div></div>'
+            )
 
         try:
             mail_configured = _send_transactional_email(email, subject, plain_msg, html_msg)
         except Exception as exc:
             EmailOTP.objects.filter(email__iexact=email).delete()
             return Response(
-                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})'},
+                {'detail': msg(lang, f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})', f'Failed to send OTP email. Please check email settings. ({exc})')},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
         if not mail_configured:
             return Response({
-                'message': 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
+                'message': msg(lang, 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।', 'Local dev mode: Email API/SMTP is not configured, so the OTP was printed to the backend console.'),
                 'cooldown': 60,
                 'smtp_configured': False,
             }, status=status.HTTP_200_OK)
 
         return Response({
-            'message': f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।',
+            'message': msg(lang, f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।', f'A 6-digit OTP code has been sent to {email}. Please check your inbox (or Spam folder).'),
             'cooldown': 60,
             'smtp_configured': True,
         }, status=status.HTTP_200_OK)
@@ -1915,22 +1959,23 @@ class SendPasswordResetOTPView(APIView):
     def post(self, request):
         email = str(request.data.get('email') or '').strip().lower()
 
+        lang = get_request_lang(request)
         if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
             return Response(
-                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                {'detail': msg(lang, 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।', 'Please provide a valid email address.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         user = User.objects.filter(email__iexact=email).first()
         if not user:
             return Response(
-                {'detail': f"'{email}' ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।"},
+                {'detail': msg(lang, f"'{email}' ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।", f"No registered account found for '{email}'.")},
                 status=status.HTTP_404_NOT_FOUND
             )
 
         if not user.is_active or (hasattr(user, 'profile') and user.profile and not user.profile.is_active):
             return Response(
-                {'detail': 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'},
+                {'detail': msg(lang, 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।', 'Your account has been deactivated. Please contact your administrator.')},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -1940,7 +1985,7 @@ class SendPasswordResetOTPView(APIView):
             if elapsed < 60:
                 wait_sec = int(60 - elapsed) + 1
                 return Response(
-                    {'detail': f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', 'retry_after': wait_sec},
+                    {'detail': msg(lang, f'নতুন OTP পাঠানোর আগে অনুগ্রহ করে {wait_sec} সেকেন্ড অপেক্ষা করুন।', f'Please wait {wait_sec} seconds before requesting a new OTP.'), 'retry_after': wait_sec},
                     status=status.HTTP_429_TOO_MANY_REQUESTS
                 )
 
@@ -1955,44 +2000,65 @@ class SendPasswordResetOTPView(APIView):
             or user.first_name
             or user.username
         )
-        subject = 'HTS GHOR - পাসওয়ার্ড রিসেট OTP কোড'
-        plain_msg = (
-            f'আসসালামু আলাইকুম {display_name},\n\n'
-            f'আপনার HTS GHOR অ্যাকাউন্টের পাসওয়ার্ড রিসেট করার জন্য ৬ সংখ্যার OTP কোড হলো: {otp_code}\n\n'
-            f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। আপনি যদি এই অনুরোধ না করে থাকেন, তবে ইমেইলটি উপেক্ষা করুন এবং কোডটি কারো সাথে শেয়ার করবেন না।\n\n'
-            f'ধন্যবাদ,\nHTS GHOR টিম'
-        )
-        html_msg = (
-            '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
-            '<div style="text-align: center; margin-bottom: 16px;">'
-            '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
-            '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">পাসওয়ার্ড রিসেট ভেরিফিকেশন কোড</p>'
-            '</div>'
-            '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
-            f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;">প্রিয় <strong>{display_name}</strong>, আপনার পাসওয়ার্ড রিসেট করার OTP কোড:</p>'
-            f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
-            '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। নিরাপত্তার স্বার্থে কোডটি কারো সাথে শেয়ার করবেন না।</p>'
-            '</div></div>'
-        )
+        if lang == 'en':
+            subject = 'HTS GHOR - Password Reset OTP Code'
+            plain_msg = (
+                f'Hello {display_name},\n\n'
+                f'Your 6-digit OTP code to reset your HTS GHOR account password is: {otp_code}\n\n'
+                f'This code is valid for 10 minutes. If you did not request this, please ignore this email and do not share the code.\n\n'
+                f'Thanks,\nHTS GHOR Team'
+            )
+            html_msg = (
+                '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+                '<div style="text-align: center; margin-bottom: 16px;">'
+                '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+                '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">Password Reset Verification Code</p>'
+                '</div>'
+                '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+                f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;">Hi <strong>{display_name}</strong>, here is your password reset OTP code:</p>'
+                f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+                '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">This code expires in <strong>10 minutes</strong>. For your security, do not share it with anyone.</p>'
+                '</div></div>'
+            )
+        else:
+            subject = 'HTS GHOR - পাসওয়ার্ড রিসেট OTP কোড'
+            plain_msg = (
+                f'আসসালামু আলাইকুম {display_name},\n\n'
+                f'আপনার HTS GHOR অ্যাকাউন্টের পাসওয়ার্ড রিসেট করার জন্য ৬ সংখ্যার OTP কোড হলো: {otp_code}\n\n'
+                f'এই কোডটি ১০ মিনিট পর্যন্ত কার্যকর থাকবে। আপনি যদি এই অনুরোধ না করে থাকেন, তবে ইমেইলটি উপেক্ষা করুন এবং কোডটি কারো সাথে শেয়ার করবেন না।\n\n'
+                f'ধন্যবাদ,\nHTS GHOR টিম'
+            )
+            html_msg = (
+                '<div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e8dfd0; border-radius: 16px; background: #faf8f5;">'
+                '<div style="text-align: center; margin-bottom: 16px;">'
+                '<h2 style="margin: 0; color: #8c6b1c; font-size: 22px;">HTS GHOR</h2>'
+                '<p style="margin: 4px 0 0; color: #6b5a45; font-size: 13px;">পাসওয়ার্ড রিসেট ভেরিফিকেশন কোড</p>'
+                '</div>'
+                '<div style="background: #ffffff; border-radius: 12px; padding: 20px; border: 1px solid #e6dcc8; text-align: center;">'
+                f'<p style="color: #2e2316; font-size: 14px; margin: 0 0 12px;">প্রিয় <strong>{display_name}</strong>, আপনার পাসওয়ার্ড রিসেট করার OTP কোড:</p>'
+                f'<div style="display: inline-block; font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #b88e2d; background: #fbf5e6; padding: 12px 24px; border-radius: 12px; border: 1px dashed #d4af37;">{otp_code}</div>'
+                '<p style="color: #7a6a58; font-size: 12px; margin: 16px 0 0;">এই কোডটি <strong>১০ মিনিট</strong> পর্যন্ত কার্যকর থাকবে। নিরাপত্তার স্বার্থে কোডটি কারো সাথে শেয়ার করবেন না।</p>'
+                '</div></div>'
+            )
 
         try:
             mail_configured = _send_transactional_email(email, subject, plain_msg, html_msg)
         except Exception as exc:
             EmailOTP.objects.filter(email__iexact=email).delete()
             return Response(
-                {'detail': f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})'},
+                {'detail': msg(lang, f'ইমেইলে OTP পাঠানো যায়নি। ইমেইল সেটিংস যাচাই করুন। ({exc})', f'Failed to send OTP email. Please check email settings. ({exc})')},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
         if not mail_configured:
             return Response({
-                'message': 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।',
+                'message': msg(lang, 'লোকাল ডেভ মোড: ইমেইল API/SMTP সেট না থাকায় OTP ব্যাকএন্ড কনসোলে প্রিন্ট করা হয়েছে।', 'Local dev mode: Email API/SMTP is not configured, so the OTP was printed to the backend console.'),
                 'cooldown': 60,
                 'smtp_configured': False,
             }, status=status.HTTP_200_OK)
 
         return Response({
-            'message': f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।',
+            'message': msg(lang, f'{email} ঠিকানায় ৬ সংখ্যার OTP কোড পাঠানো হয়েছে! অনুগ্রহ করে ইনবক্স (বা Spam ফোল্ডার) চেক করুন।', f'A 6-digit OTP code has been sent to {email}. Please check your inbox (or Spam folder).'),
             'cooldown': 60,
             'smtp_configured': True,
         }, status=status.HTTP_200_OK)
@@ -2018,61 +2084,62 @@ class ResetPasswordWithOTPView(APIView):
         new_password = str(request.data.get('new_password') or '').strip()
         confirm_password = request.data.get('confirm_password')
 
+        lang = get_request_lang(request)
         if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
             return Response(
-                {'detail': 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।'},
+                {'detail': msg(lang, 'অনুগ্রহ করে একটি সঠিক ইমেইল/জিমেইল ঠিকানা দিন।', 'Please provide a valid email address.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if not otp_code or not re.match(r'^\d{6}$', otp_code):
             return Response(
-                {'detail': 'অনুগ্রহ করে আপনার ইমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।'},
+                {'detail': msg(lang, 'অনুগ্রহ করে আপনার ইমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।', 'Please enter the 6-digit OTP code sent to your email.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if not new_password or len(new_password) < 6:
             return Response(
-                {'detail': 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'},
+                {'detail': msg(lang, 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।', 'New password must be at least 6 characters long.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if confirm_password is not None and str(confirm_password).strip() != new_password:
             return Response(
-                {'detail': 'নতুন পাসওয়ার্ড ও কনফার্ম পাসওয়ার্ড মেলেনি।'},
+                {'detail': msg(lang, 'নতুন পাসওয়ার্ড ও কনফার্ম পাসওয়ার্ড মেলেনি।', 'New password and confirm password do not match.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         user = User.objects.filter(email__iexact=email).first()
         if not user:
             return Response(
-                {'detail': 'এই ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।'},
+                {'detail': msg(lang, 'এই ইমেইল ঠিকানায় কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।', 'No registered account found for this email address.')},
                 status=status.HTTP_404_NOT_FOUND
             )
 
         if not user.is_active or (hasattr(user, 'profile') and user.profile and not user.profile.is_active):
             return Response(
-                {'detail': 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।'},
+                {'detail': msg(lang, 'আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।', 'Your account has been deactivated. Please contact your administrator.')},
                 status=status.HTTP_403_FORBIDDEN
             )
 
         otp_record = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
         if not otp_record:
             return Response(
-                {'detail': 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।'},
+                {'detail': msg(lang, 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।', 'No OTP found. Please click "Send OTP" first.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if timezone.now() > otp_record.expires_at:
             otp_record.delete()
             return Response(
-                {'detail': 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।'},
+                {'detail': msg(lang, 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।', 'OTP code has expired. Please request a new OTP.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if otp_record.attempts >= 5:
             otp_record.delete()
             return Response(
-                {'detail': 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।'},
+                {'detail': msg(lang, 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।', 'Too many incorrect OTP attempts. Please request a new OTP.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -2081,7 +2148,7 @@ class ResetPasswordWithOTPView(APIView):
             otp_record.save(update_fields=['attempts'])
             remaining = max(0, 5 - otp_record.attempts)
             return Response(
-                {'detail': f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।'},
+                {'detail': msg(lang, f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।', f'Incorrect OTP code! You have {remaining} attempt(s) remaining.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -2093,7 +2160,7 @@ class ResetPasswordWithOTPView(APIView):
         Token.objects.filter(user=user).delete()
 
         return Response({
-            'message': 'আপনার পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে! এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।',
+            'message': msg(lang, 'আপনার পাসওয়ার্ড সফলভাবে পরিবর্তন হয়েছে! এখন নতুন পাসওয়ার্ড দিয়ে লগইন করুন।', 'Your password has been reset successfully! Please log in with your new password.'),
         }, status=status.HTTP_200_OK)
 
 
@@ -2114,44 +2181,45 @@ class RegisterShopView(APIView):
         password = str(request.data.get('password') or '').strip()
         otp_code = str(request.data.get('otp') or '').strip()
 
+        lang = get_request_lang(request)
         if not business_name or not owner_name or not email or not password:
             return Response(
-                {'detail': 'দোকানের নাম, আপনার নাম, ইমেইল এবং পাসওয়ার্ড প্রদান করা আবশ্যক।'},
+                {'detail': msg(lang, 'দোকানের নাম, আপনার নাম, ইমেইল এবং পাসওয়ার্ড প্রদান করা আবশ্যক।', 'Shop name, your name, email, and password are required.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if len(password) < 6:
             return Response(
-                {'detail': 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'},
+                {'detail': msg(lang, 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।', 'Password must be at least 6 characters long.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if User.objects.filter(email__iexact=email).exists():
             return Response(
-                {'detail': f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।"},
+                {'detail': msg(lang, f"'{email}' ইমেইলটি ইতিমধ্যে নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন।", f"'{email}' is already registered. Please log in.")},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         if not otp_code or not re.match(r'^\d{6}$', otp_code):
             return Response(
-                {'detail': 'অনুগ্রহ করে আপনার জিমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।'},
+                {'detail': msg(lang, 'অনুগ্রহ করে আপনার জিমেইলে পাঠানো ৬ সংখ্যার OTP কোডটি দিন।', 'Please enter the 6-digit OTP code sent to your email.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         otp_record = EmailOTP.objects.filter(email__iexact=email).order_by('-created_at').first()
         if not otp_record:
             return Response(
-                {'detail': 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।'},
+                {'detail': msg(lang, 'কোনো OTP পাওয়া যায়নি। প্রথমে "OTP পাঠান" বাটনে ক্লিক করুন।', 'No OTP found. Please click "Send OTP" first.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if timezone.now() > otp_record.expires_at:
             otp_record.delete()
             return Response(
-                {'detail': 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।'},
+                {'detail': msg(lang, 'OTP কোডের মেয়াদ শেষ হয়ে গেছে। নতুন OTP পাঠান।', 'OTP code has expired. Please request a new OTP.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if otp_record.attempts >= 5:
             otp_record.delete()
             return Response(
-                {'detail': 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।'},
+                {'detail': msg(lang, 'অনেকবার ভুল OTP দেওয়া হয়েছে। অনুগ্রহ করে নতুন OTP পাঠান।', 'Too many incorrect OTP attempts. Please request a new OTP.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
         if not secrets.compare_digest(otp_record.otp_code, otp_code):
@@ -2159,7 +2227,7 @@ class RegisterShopView(APIView):
             otp_record.save(update_fields=['attempts'])
             remaining = max(0, 5 - otp_record.attempts)
             return Response(
-                {'detail': f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।'},
+                {'detail': msg(lang, f'ভুল OTP কোড! আপনার আরও {remaining} বার চেষ্টা করার সুযোগ আছে।', f'Incorrect OTP code! You have {remaining} attempt(s) remaining.')},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -2187,6 +2255,8 @@ class RegisterShopView(APIView):
             business_name=business_name,
             phone=phone or '01700000000',
             email=email,
+            default_language=lang,
+            print_language=lang,
         )
 
         user = User.objects.create_user(
@@ -2204,13 +2274,18 @@ class RegisterShopView(APIView):
         profile.role = 'admin'
         profile.full_name = owner_name
         profile.phone = phone
+        profile.preferred_language = lang
         profile.is_active = True
         profile.save()
         token, _ = Token.objects.get_or_create(user=user)
         return Response({
             'token': token.key,
-            'user': UserSerializer(user).data,
-            'message': f'অভিনন্দন! আপনার দোকান "{business_name}" তৈরি হয়েছে ({trial_days} দিনের ফ্রি ট্রায়াল চালু)।',
+            'user': UserSerializer(user, context={'request': request}).data,
+            'message': msg(
+                lang,
+                f'অভিনন্দন! আপনার দোকান "{business_name}" তৈরি হয়েছে ({trial_days} দিনের ফ্রি ট্রায়াল চালু)।',
+                f'Congratulations! Your shop "{business_name}" has been created ({trial_days}-day free trial active).',
+            ),
         }, status=status.HTTP_201_CREATED)
 
 
@@ -2243,10 +2318,10 @@ class TenantShopViewSet(viewsets.ModelViewSet):
         trial_days = int(request.data.get('trial_days') or 7)
 
         if not name:
-            return Response({'detail': 'দোকানের নাম দিন।'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, 'দোকানের নাম দিন।', 'Shop name is required.')}, status=status.HTTP_400_BAD_REQUEST)
 
         if owner_email and User.objects.filter(email__iexact=owner_email).exists():
-            return Response({'detail': f"'{owner_email}' ইমেইলটি ইতিমধ্যে ব্যবহৃত হয়েছে।"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': rmsg(request, f"'{owner_email}' ইমেইলটি ইতিমধ্যে ব্যবহৃত হয়েছে।", f"'{owner_email}' is already in use.")}, status=status.HTTP_400_BAD_REQUEST)
 
         now = timezone.now()
         trial_end = (now + timedelta(days=trial_days)) if plan_type == 'trial' else None
@@ -2392,7 +2467,7 @@ class TenantShopViewSet(viewsets.ModelViewSet):
         )
         if not target_profile or not target_profile.user:
             return Response(
-                {'detail': 'এই দোকানে প্রবেশ করার মতো কোনো সক্রিয় ইউজার পাওয়া যায়নি।'},
+                {'detail': rmsg(request, 'এই দোকানে প্রবেশ করার মতো কোনো সক্রিয় ইউজার পাওয়া যায়নি।', 'No active user found to access this shop.')},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         target_user = target_profile.user
@@ -2400,7 +2475,7 @@ class TenantShopViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 'token': token.key,
-                'user': UserSerializer(target_user).data,
+                'user': UserSerializer(target_user, context={'request': request}).data,
             },
             status=status.HTTP_200_OK,
         )
@@ -2578,7 +2653,7 @@ class SubscriptionPlanConfigView(APIView):
 
     def _save(self, request):
         if get_user_role(request.user) != 'developer':
-            return Response({'detail': 'শুধুমাত্র ডেভেলপার এই সেটিংস পরিবর্তন করতে পারবেন।'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'detail': rmsg(request, 'শুধুমাত্র ডেভেলপার এই সেটিংস পরিবর্তন করতে পারবেন।', 'Only Developer can modify these settings.')}, status=status.HTTP_403_FORBIDDEN)
         from .models import SubscriptionPlanConfig
         merged = self._merged_config(request.data)
         obj = SubscriptionPlanConfig.objects.order_by('-id').first()
@@ -2634,7 +2709,7 @@ class AssistantLiveContextView(APIView):
             return Response({
                 'scoped': False,
                 'role': role,
-                'message': 'কোনো নির্দিষ্ট দোকান নির্বাচিত নেই।',
+                'message': rmsg(request, 'কোনো নির্দিষ্ট দোকান নির্বাচিত নেই।', 'No specific shop is selected.'),
             }, status=status.HTTP_200_OK)
 
         can_see_cost_data = role in ('developer', 'admin')
@@ -2913,21 +2988,26 @@ def _send_portal_credentials_email_async(to_email, party_name, portal_label, sho
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _provision_party_portal_account(party, force_reset=False):
+def _provision_party_portal_account(party, force_reset=False, lang='bn'):
     """
     Automatically provisions a read-only customer/engineer portal User account when a Party
     has an email address, and emails the auto-generated password.
     Never modifies or resets existing ERP staff/admin/manager/developer accounts.
     """
+    lang = 'en' if str(lang or '').lower().startswith('en') else 'bn'
     if not party or party.party_type not in ('customer', 'both', 'engineer'):
-        return {'ok': False, 'message': 'এই পার্টির জন্য পোর্টাল প্রযোজ্য নয়।'}
+        return {'ok': False, 'message': msg(lang, 'এই পার্টির জন্য পোর্টাল প্রযোজ্য নয়।', 'Portal access is not applicable for this party.')}
 
     email = (party.email or '').strip().lower()
     if not email or '@' not in email:
-        return {'ok': False, 'message': 'বৈধ ইমেইল পাওয়া যায়নি।'}
+        return {'ok': False, 'message': msg(lang, 'বৈধ ইমেইল পাওয়া যায়নি।', 'No valid email address found.')}
 
     target_role = 'engineer' if party.party_type == 'engineer' else 'customer'
-    portal_label = 'ইঞ্জিনিয়ার পোর্টাল' if target_role == 'engineer' else 'কাস্টমার পোর্টাল'
+    portal_label = (
+        msg(lang, 'ইঞ্জিনিয়ার পোর্টাল', 'Engineer Portal')
+        if target_role == 'engineer'
+        else msg(lang, 'কাস্টমার পোর্টাল', 'Customer Portal')
+    )
 
     shop = party.shop
     shop_settings = ShopSettings.objects.filter(shop=shop).first() if shop else None
@@ -2941,7 +3021,11 @@ def _provision_party_portal_account(party, force_reset=False):
         if existing_role not in ('customer', 'engineer'):
             return {
                 'ok': False,
-                'message': 'এই জিমেইলটি ইতিমধ্যে একটি ERP অ্যাডমিন/স্টাফ অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।',
+                'message': msg(
+                    lang,
+                    'এই জিমেইলটি ইতিমধ্যে একটি ERP অ্যাডমিন/স্টাফ অ্যাকাউন্ট হিসেবে ব্যবহৃত হচ্ছে।',
+                    'This email is already used by an ERP Admin/Staff account.',
+                ),
             }
 
         if force_reset:
@@ -2955,10 +3039,10 @@ def _provision_party_portal_account(party, force_reset=False):
                 profile.full_name = party.name
             profile.save(update_fields=['is_active', 'full_name'])
             _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
-            return {'ok': True, 'message': f'{email}-এ নতুন পোর্টাল পাসওয়ার্ড পাঠানো হয়েছে।'}
+            return {'ok': True, 'message': msg(lang, f'{email}-এ নতুন পোর্টাল পাসওয়ার্ড পাঠানো হয়েছে।', f'A new portal password has been sent to {email}.')}
 
         _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=None, is_existing_account=True)
-        return {'ok': True, 'message': f'{email}-এ পোর্টাল নোটিফিকেশন পাঠানো হয়েছে।'}
+        return {'ok': True, 'message': msg(lang, f'{email}-এ পোর্টাল নোটিফিকেশন পাঠানো হয়েছে।', f'Portal notification has been sent to {email}.')}
 
     # Create brand new portal user with auto-generated password
     raw_password = _generate_portal_password()
@@ -2984,7 +3068,7 @@ def _provision_party_portal_account(party, force_reset=False):
     profile.save()
 
     _send_portal_credentials_email_async(email, party.name, portal_label, shop_name, password=raw_password)
-    return {'ok': True, 'message': f'{email}-এ অটো-জেনারেটেড পাসওয়ার্ড পাঠানো হয়েছে।'}
+    return {'ok': True, 'message': msg(lang, f'{email}-এ অটো-জেনারেটেড পাসওয়ার্ড পাঠানো হয়েছে।', f'Auto-generated portal password has been sent to {email}.')}
 
 
 class PortalMeView(APIView):
@@ -2999,6 +3083,11 @@ class PortalMeView(APIView):
         1: 'জানু', 2: 'ফেব্রু', 3: 'মার্চ', 4: 'এপ্রিল',
         5: 'মে', 6: 'জুন', 7: 'জুলাই', 8: 'আগস্ট',
         9: 'সেপ্টে', 10: 'অক্টো', 11: 'নভে', 12: 'ডিসে',
+    }
+    EN_MONTHS = {
+        1: 'Jan', 2: 'Feb', 3: 'Mar', 4: 'Apr',
+        5: 'May', 6: 'Jun', 7: 'Jul', 8: 'Aug',
+        9: 'Sep', 10: 'Oct', 11: 'Nov', 12: 'Dec',
     }
 
     def _to_float(self, val):
@@ -3043,7 +3132,7 @@ class PortalMeView(APIView):
             return ('rod', qty)
         return ('other', qty)
 
-    def _last_six_month_keys(self):
+    def _last_six_month_keys(self, lang='bn'):
         now = timezone.localtime(timezone.now())
         y, m = now.year, now.month
         keys = []
@@ -3054,12 +3143,14 @@ class PortalMeView(APIView):
                 m = 12
                 y -= 1
         keys.reverse()
+        month_map = self.EN_MONTHS if lang == 'en' else self.BN_MONTHS
         return [
-            (f'{yr:04d}-{mo:02d}', f'{self.BN_MONTHS.get(mo, str(mo))} {str(yr)[2:]}')
+            (f'{yr:04d}-{mo:02d}', f'{month_map.get(mo, str(mo))} {str(yr)[2:]}')
             for yr, mo in keys
         ]
 
     def get(self, request):
+        lang = get_request_lang(request)
         user = request.user
         email = (user.email or '').strip().lower()
         if not email:
@@ -3072,7 +3163,7 @@ class PortalMeView(APIView):
             .order_by('-created_at')
         )
 
-        month_slots = self._last_six_month_keys()
+        month_slots = self._last_six_month_keys(lang=lang)
         profiles_payload = []
 
         for party in parties:
@@ -3100,7 +3191,7 @@ class PortalMeView(APIView):
                 'address': (shop_settings.address if shop_settings else ''),
                 'logo_url': (shop_settings.logo_url if shop_settings else None),
                 'currency': (shop_settings.currency if shop_settings and shop_settings.currency else '৳'),
-                'receipt_footer': (shop_settings.receipt_footer if shop_settings and shop_settings.receipt_footer else 'ধন্যবাদ, আবার আসবেন!'),
+                'receipt_footer': (shop_settings.receipt_footer if shop_settings and shop_settings.receipt_footer else msg(lang, 'ধন্যবাদ, আবার আসবেন!', 'Thank you, please visit again!')),
                 'bank_accounts': bank_accounts,
             }
 
@@ -3153,7 +3244,7 @@ class PortalMeView(APIView):
                         monthly_map[mk]['rod_kg'] = round(monthly_map[mk]['rod_kg'] + r_kg, 2)
                         monthly_map[mk]['cement_bags'] = round(monthly_map[mk]['cement_bags'] + c_bag, 2)
 
-                    cust_name = (tx.party_name or (tx.party.name if tx.party else '') or 'সাধারণ গ্রাহক').strip()
+                    cust_name = (tx.party_name or (tx.party.name if tx.party else '') or msg(lang, 'সাধারণ গ্রাহক', 'Walk-in Customer')).strip()
                     s_name = (tx.site_name or '').strip()
                     unique_clients.add(cust_name)
                     if s_name:

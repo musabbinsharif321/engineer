@@ -1,5 +1,6 @@
 from decimal import Decimal
 from rest_framework import serializers
+from .i18n import get_request_lang, msg
 from .models import (
     TenantShop,
     ShopSettings,
@@ -810,29 +811,43 @@ class TransactionSerializer(serializers.ModelSerializer):
                     clean_bn = str(bank_name).split(' - ')[0].split(' (')[0].strip()
                     target_bank = bank_base_qs.filter(name__icontains=clean_bn).first()
 
+                req_lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
                 avail_balance = target_bank.balance if target_bank else bank_bal
-                bank_label = f"'{target_bank.name}'" if target_bank else "ব্যাংক"
+                bank_label = f"'{target_bank.name}'" if target_bank else msg(req_lang, 'ব্যাংক', 'bank')
                 if paid_amt > avail_balance:
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, পেমেন্ট দিতে চাচ্ছেন: ৳ {paid_amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।"
+                        'paid_amount': msg(
+                            req_lang,
+                            f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত {bank_label} একাউন্ট ব্যালেন্স: ৳ {avail_balance:,.2f}, পেমেন্ট দিতে চাচ্ছেন: ৳ {paid_amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন অথবা বাকি চালান হিসেবে কাটুন।",
+                            f"Insufficient bank balance! (Selected {bank_label} account balance: ৳ {avail_balance:,.2f}, trying to pay: ৳ {paid_amt:,.2f}). Please deposit funds into this bank account first or save as due.",
+                        )
                     })
-                
+
                 # Check cash balance for shipping and labor if paid in cash
                 if extra_cash_expenses > 0 and extra_cash_expenses > cash_bal:
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, গাড়ি ভাড়া ও লেবার বাবদ নগদ পরিশোধ করতে চাচ্ছেন: ৳ {extra_cash_expenses:,.2f} [গাড়ি ভাড়া: ৳ {ship_paid:,.2f}, লেবার: ৳ {lab_paid:,.2f}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে গাড়ি ভাড়া/লেবার নগদ পরিশোধ করা যাবে না।"
+                        'paid_amount': msg(
+                            req_lang,
+                            f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, গাড়ি ভাড়া ও লেবার বাবদ নগদ পরিশোধ করতে চাচ্ছেন: ৳ {extra_cash_expenses:,.2f} [গাড়ি ভাড়া: ৳ {ship_paid:,.2f}, লেবার: ৳ {lab_paid:,.2f}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে গাড়ি ভাড়া/লেবার নগদ পরিশোধ করা যাবে না।",
+                            f"Insufficient cash balance! (Current cash balance: ৳ {cash_bal:,.2f}, cash needed for transport & labor: ৳ {extra_cash_expenses:,.2f} [Transport: ৳ {ship_paid:,.2f}, Labor: ৳ {lab_paid:,.2f}]). Cannot pay transport/labor in cash without sufficient cash balance.",
+                        )
                     })
             else:
+                req_lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
                 # Cash & Bank Transfer: Check Cash balance for total cash outflow (goods paid + shipping + labor)
                 total_cash_needed = paid_amt + extra_cash_expenses
                 if total_cash_needed > 0 and total_cash_needed > cash_bal:
-                    breakdown = f"পণ্য বাবদ: ৳ {paid_amt:,.2f}"
+                    breakdown = msg(req_lang, f"পণ্য বাবদ: ৳ {paid_amt:,.2f}", f"Goods: ৳ {paid_amt:,.2f}")
                     if ship_paid > 0:
-                        breakdown += f" + গাড়ি ভাড়া: ৳ {ship_paid:,.2f}"
+                        breakdown += msg(req_lang, f" + গাড়ি ভাড়া: ৳ {ship_paid:,.2f}", f" + Transport: ৳ {ship_paid:,.2f}")
                     if lab_paid > 0:
-                        breakdown += f" + লেবার খরচ: ৳ {lab_paid:,.2f}"
+                        breakdown += msg(req_lang, f" + লেবার খরচ: ৳ {lab_paid:,.2f}", f" + Labor: ৳ {lab_paid:,.2f}")
                     raise serializers.ValidationError({
-                        'paid_amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, মোট নগদ পরিশোধ করতে চাচ্ছেন: ৳ {total_cash_needed:,.2f} [{breakdown}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে নগদ প্রদান বা গাড়ি ভাড়া/লেবার পরিশোধ করা যাবে না।"
+                        'paid_amount': msg(
+                            req_lang,
+                            f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, মোট নগদ পরিশোধ করতে চাচ্ছেন: ৳ {total_cash_needed:,.2f} [{breakdown}])। ক্যাশে পর্যাপ্ত ব্যালেন্স না থাকলে নগদ প্রদান বা গাড়ি ভাড়া/লেবার পরিশোধ করা যাবে না।",
+                            f"Insufficient cash balance! (Current cash balance: ৳ {cash_bal:,.2f}, total cash needed: ৳ {total_cash_needed:,.2f} [{breakdown}]). Cannot make cash payment or pay transport/labor without sufficient cash balance.",
+                        )
                     })
 
         # Stock availability validation for sales: prevent selling more than available stock
@@ -870,12 +885,17 @@ class TransactionSerializer(serializers.ModelSerializer):
                         requested_by_prod[prod.id] = requested_by_prod.get(prod.id, Decimal('0')) + qty
                         prod_map[prod.id] = prod
 
+            req_lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
             for pid, req_qty in requested_by_prod.items():
                 prod = prod_map[pid]
                 avail_stock = Decimal(str(prod.stock or 0)) + old_qty_by_prod.get(pid, Decimal('0'))
                 if req_qty > avail_stock + Decimal('0.001'):
                     raise serializers.ValidationError({
-                        'items': f"স্টকে পর্যাপ্ত পণ্য নেই! '{prod.name}'-এর বর্তমান স্টক: {float(avail_stock):g} {prod.unit}, কিন্তু বিক্রয় করতে চাচ্ছেন: {float(req_qty):g} {prod.unit}। স্টকের চেয়ে বেশি বিক্রয় করা যাবে না।"
+                        'items': msg(
+                            req_lang,
+                            f"স্টকে পর্যাপ্ত পণ্য নেই! '{prod.name}'-এর বর্তমান স্টক: {float(avail_stock):g} {prod.unit}, কিন্তু বিক্রয় করতে চাচ্ছেন: {float(req_qty):g} {prod.unit}। স্টকের চেয়ে বেশি বিক্রয় করা যাবে না।",
+                            f"Insufficient stock! Current stock for '{prod.name}' is {float(avail_stock):g} {prod.unit}, but trying to sell {float(req_qty):g} {prod.unit}. Cannot sell more than available stock.",
+                        )
                     })
 
         return attrs
@@ -1161,6 +1181,7 @@ class ExpenseSerializer(serializers.ModelSerializer):
             if not is_adjustment:
                 exclude_id = self.instance.id if self.instance else None
                 req = self.context.get('request') if hasattr(self, 'context') else None
+                req_lang = get_request_lang(req)
                 shop_ctx = getattr(getattr(getattr(req, 'user', None), 'profile', None), 'shop', None) or getattr(self.instance, 'shop', None)
                 cash_bal, bank_bal = get_available_balances(exclude_expense_id=exclude_id, shop=shop_ctx)
                 is_bank = any(b in pay_method for b in ['bank', 'cheque', 'mobile', 'bkash'])
@@ -1170,16 +1191,28 @@ class ExpenseSerializer(serializers.ModelSerializer):
                         target_bank_bal = target_bank.balance
                         if amt > target_bank_bal:
                             raise serializers.ValidationError({
-                                'amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত '{target_bank.name}' একাউন্ট ব্যালেন্স: ৳ {target_bank_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন।"
+                                'amount': msg(
+                                    req_lang,
+                                    f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (নির্বাচিত '{target_bank.name}' একাউন্ট ব্যালেন্স: ৳ {target_bank_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে এই ব্যাংক একাউন্টে ব্যালেন্স জমা করুন।",
+                                    f"Insufficient bank balance! (Selected '{target_bank.name}' balance: ৳ {target_bank_bal:,.2f}, expense amount: ৳ {amt:,.2f}). Please deposit funds first.",
+                                )
                             })
                     elif amt > bank_bal:
                         raise serializers.ValidationError({
-                            'amount': f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (বর্তমান ব্যাংক ব্যালেন্স: ৳ {bank_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে ব্যাংকে ব্যালেন্স জমা করুন।"
+                            'amount': msg(
+                                req_lang,
+                                f"পর্যাপ্ত ব্যাংক ব্যালেন্স নেই! (বর্তমান ব্যাংক ব্যালেন্স: ৳ {bank_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে ব্যাংকে ব্যালেন্স জমা করুন।",
+                                f"Insufficient bank balance! (Current bank balance: ৳ {bank_bal:,.2f}, expense amount: ৳ {amt:,.2f}). Please deposit funds first.",
+                            )
                         })
                 else:
                     if amt > cash_bal:
                         raise serializers.ValidationError({
-                            'amount': f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে ক্যাশে ব্যালেন্স জমা করুন।"
+                            'amount': msg(
+                                req_lang,
+                                f"পর্যাপ্ত নগদ ক্যাশ ব্যালেন্স নেই! (বর্তমান ক্যাশ ব্যালেন্স: ৳ {cash_bal:,.2f}, খরচ দিতে চাচ্ছেন: ৳ {amt:,.2f})। অনুগ্রহ করে আগে ক্যাশে ব্যালেন্স জমা করুন।",
+                                f"Insufficient cash balance! (Current cash balance: ৳ {cash_bal:,.2f}, expense amount: ৳ {amt:,.2f}). Please add cash first.",
+                            )
                         })
         return attrs
 
@@ -1214,13 +1247,43 @@ class HawlatSerializer(serializers.ModelSerializer):
 from django.contrib.auth.models import User
 from .models import UserProfile
 
+ROLE_DISPLAY_EN = {
+    'developer': 'Developer',
+    'admin': 'Admin',
+    'manager': 'Manager',
+    'staff': 'Staff',
+    'customer': 'Customer',
+    'engineer': 'Engineer',
+}
+ROLE_BADGE_EN = {
+    'developer': '🛠️ Developer',
+    'admin': '⚡ Admin',
+    'manager': '📋 Manager',
+    'staff': '👔 Staff',
+    'customer': '🛒 Customer',
+    'engineer': '👷 Engineer',
+}
+
+
 class UserProfileSerializer(serializers.ModelSerializer):
-    role_display = serializers.CharField(source='get_role_display', read_only=True)
-    role_badge = serializers.CharField(source='role_display_badge', read_only=True)
+    role_display = serializers.SerializerMethodField()
+    role_badge = serializers.SerializerMethodField()
 
     class Meta:
         model = UserProfile
-        fields = ['id', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'is_active', 'created_at']
+        fields = ['id', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'preferred_language', 'is_active', 'created_at']
+
+    def get_role_display(self, obj):
+        lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
+        if lang == 'en':
+            return ROLE_DISPLAY_EN.get(obj.role, obj.role)
+        return obj.get_role_display()
+
+    def get_role_badge(self, obj):
+        lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
+        if lang == 'en':
+            return ROLE_BADGE_EN.get(obj.role, obj.role)
+        return obj.role_display_badge
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -1231,11 +1294,12 @@ class UserSerializer(serializers.ModelSerializer):
     full_name = serializers.SerializerMethodField()
     phone = serializers.SerializerMethodField()
     avatar = serializers.SerializerMethodField()
+    preferred_language = serializers.SerializerMethodField()
     shop = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ['id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'is_superuser', 'profile', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'shop', 'date_joined']
+        fields = ['id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'is_superuser', 'profile', 'role', 'role_display', 'role_badge', 'full_name', 'phone', 'avatar', 'preferred_language', 'shop', 'date_joined']
 
     def get_role(self, obj):
         if hasattr(obj, 'profile') and obj.profile and obj.profile.role:
@@ -1265,11 +1329,19 @@ class UserSerializer(serializers.ModelSerializer):
         }
 
     def get_role_display(self, obj):
+        lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
+        role = self.get_role(obj)
+        if lang == 'en':
+            return ROLE_DISPLAY_EN.get(role, role)
         if hasattr(obj, 'profile') and obj.profile:
             return obj.profile.get_role_display()
         return 'ডেভেলপার' if obj.is_superuser else 'স্টাফ'
 
     def get_role_badge(self, obj):
+        lang = get_request_lang(self.context.get('request') if hasattr(self, 'context') else None)
+        role = self.get_role(obj)
+        if lang == 'en':
+            return ROLE_BADGE_EN.get(role, role)
         if hasattr(obj, 'profile') and obj.profile:
             return obj.profile.role_display_badge
         return '🛠️ ডেভেলপার' if obj.is_superuser else '👔 স্টাফ'
@@ -1289,5 +1361,10 @@ class UserSerializer(serializers.ModelSerializer):
         if hasattr(obj, 'profile') and obj.profile:
             return obj.profile.avatar or ''
         return ''
+
+    def get_preferred_language(self, obj):
+        if hasattr(obj, 'profile') and obj.profile and obj.profile.preferred_language in ('bn', 'en'):
+            return obj.profile.preferred_language
+        return 'bn'
 
 

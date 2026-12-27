@@ -14,15 +14,18 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Automatically load .env file if present
 _env_file = BASE_DIR / '.env'
 if _env_file.exists():
-    with open(_env_file, 'r', encoding='utf-8') as _f:
-        for _line in _f:
-            _line = _line.strip()
-            if _line and not _line.startswith('#') and '=' in _line:
-                _k, _v = _line.split('=', 1)
-                _k = _k.strip()
-                _v = _v.strip().strip('"').strip("'")
-                if _k not in os.environ:
-                    os.environ[_k] = _v
+    try:
+        with open(_env_file, 'r', encoding='utf-8') as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith('#') and '=' in _line:
+                    _k, _v = _line.split('=', 1)
+                    _k = _k.strip()
+                    _v = _v.strip().strip('"').strip("'")
+                    if _k not in os.environ:
+                        os.environ[_k] = _v
+    except OSError:
+        pass
 
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-dokan-erp-secret-key-high-performance-key')
 

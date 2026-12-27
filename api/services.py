@@ -2,6 +2,7 @@ from decimal import Decimal
 import json
 from django.db.models import Sum
 from .models import Product, TransactionItem, ShopSettings
+from .i18n import msg
 
 
 def _is_wac_enabled_for_shop(shop):
@@ -332,12 +333,13 @@ def recalculate_all_shop_products_wac(shop=None):
     return count
 
 
-def generate_product_cost_log(product_or_id):
+def generate_product_cost_log(product_or_id, lang='bn'):
     """
     Generates a full chronological step-by-step history log for a product,
     showing every invoice, quantity change, rate, and weighted cost calculation formula
     (or manual stock history when WAC is disabled).
     """
+    lang = 'en' if str(lang or '').lower().startswith('en') else 'bn'
     if not product_or_id:
         return None
 
@@ -386,10 +388,10 @@ def generate_product_cost_log(product_or_id):
             'date': product.created_at.strftime('%d/%m/%Y %I:%M %p') if product.created_at else '',
             'raw_date': product.created_at.isoformat() if product.created_at else '',
             'type': 'opening_stock',
-            'type_bn': 'প্রারম্ভিক মজুদ (Opening Stock)',
+            'type_bn': msg(lang, 'প্রারম্ভিক মজুদ (Opening Stock)', 'Opening Stock'),
             'transaction_type': 'opening_stock',
-            'transaction_type_label': 'প্রারম্ভিক মজুদ (Opening Stock)',
-            'party_name': 'দোকান মজুদ',
+            'transaction_type_label': msg(lang, 'প্রারম্ভিক মজুদ (Opening Stock)', 'Opening Stock'),
+            'party_name': msg(lang, 'দোকান মজুদ', 'Shop Stock'),
             'quantity': opening_qty,
             'unit': product.unit,
             'rate': opening_rate,
@@ -404,7 +406,11 @@ def generate_product_cost_log(product_or_id):
             'cost_before': 0.0,
             'cost_after': opening_rate,
             'cost_change': 0.0,
-            'formula': f"প্রারম্ভিক মজুদ: +{opening_qty} {product.unit} (প্রারম্ভিক দর: ৳{opening_rate})",
+            'formula': msg(
+                lang,
+                f"প্রারম্ভিক মজুদ: +{opening_qty} {product.unit} (প্রারম্ভিক দর: ৳{opening_rate})",
+                f"Opening Stock: +{opening_qty} {product.unit} (Opening Rate: ৳{opening_rate})",
+            ),
             'is_edited': False,
             'edited_at': '',
             'recalculation_reason': '',
@@ -447,30 +453,54 @@ def generate_product_cost_log(product_or_id):
                         f"{round(stock_before + qty, 2)} = ৳{round(running_purchase_price, 2)}"
                     )
                 elif landed_price > 0:
-                    parts = [f"মূল ৳{round(unit_price, 2)}"]
+                    parts = [msg(lang, f"মূল ৳{round(unit_price, 2)}", f"Base ৳{round(unit_price, 2)}")]
                     if discount_per_unit > 0:
-                        parts.append(f"- কমিশন ৳{round(discount_per_unit, 2)}")
+                        parts.append(msg(lang, f"- কমিশন ৳{round(discount_per_unit, 2)}", f"- Commission ৳{round(discount_per_unit, 2)}"))
                     if extra_per_unit > 0:
-                        parts.append(f"+ খরচ ৳{round(extra_per_unit, 2)}")
+                        parts.append(msg(lang, f"+ খরচ ৳{round(extra_per_unit, 2)}", f"+ Expense ৳{round(extra_per_unit, 2)}"))
                     if len(parts) > 1:
-                        formula = f"নতুন গড় ক্রয়মূল্য: {' '.join(parts)} = ৳{round(landed_price, 2)}"
+                        formula = msg(
+                            lang,
+                            f"নতুন গড় ক্রয়মূল্য: {' '.join(parts)} = ৳{round(landed_price, 2)}",
+                            f"New Avg Cost: {' '.join(parts)} = ৳{round(landed_price, 2)}",
+                        )
                     else:
-                        formula = f"নতুন গড় ক্রয়মূল্য: ৳{round(landed_price, 2)}"
+                        formula = msg(
+                            lang,
+                            f"নতুন গড় ক্রয়মূল্য: ৳{round(landed_price, 2)}",
+                            f"New Avg Cost: ৳{round(landed_price, 2)}",
+                        )
                 else:
-                    formula = f"ক্রয়: +{round(qty, 2)} {product.unit}"
+                    formula = msg(
+                        lang,
+                        f"ক্রয়: +{round(qty, 2)} {product.unit}",
+                        f"Purchase: +{round(qty, 2)} {product.unit}",
+                    )
             else:
-                formula = f"ক্রয়: +{round(qty, 2)} {product.unit} (ম্যানুয়াল ক্রয়মূল্য মোড — গড় ক্রয়মূল্য বন্ধ)"
+                formula = msg(
+                    lang,
+                    f"ক্রয়: +{round(qty, 2)} {product.unit} (ম্যানুয়াল ক্রয়মূল্য মোড — গড় ক্রয়মূল্য বন্ধ)",
+                    f"Purchase: +{round(qty, 2)} {product.unit} (Manual cost mode — WAC off)",
+                )
 
             running_stock += qty
 
         elif tx_type == 'sale':
             running_stock = max(0.0, running_stock - qty)
             sale_snap = float(item.cost_price) if (item.cost_price is not None and item.cost_price > 0) else round(running_purchase_price, 2)
-            formula = f"বিক্রি: -{round(qty, 2)} {product.unit} (হিসাবকৃত ক্রয়মূল্য ৳{round(sale_snap, 2)})"
+            formula = msg(
+                lang,
+                f"বিক্রি: -{round(qty, 2)} {product.unit} (হিসাবকৃত ক্রয়মূল্য ৳{round(sale_snap, 2)})",
+                f"Sale: -{round(qty, 2)} {product.unit} (Recorded Cost ৳{round(sale_snap, 2)})",
+            )
 
         elif tx_type == 'sale_return':
             running_stock += qty
-            formula = f"বিক্রয় ফেরত: +{round(qty, 2)} {product.unit} (ক্রয়মূল্য ৳{round(running_purchase_price, 2)})"
+            formula = msg(
+                lang,
+                f"বিক্রয় ফেরত: +{round(qty, 2)} {product.unit} (ক্রয়মূল্য ৳{round(running_purchase_price, 2)})",
+                f"Sale Return: +{round(qty, 2)} {product.unit} (Cost ৳{round(running_purchase_price, 2)})",
+            )
 
         elif tx_type == 'purchase_return':
             if wac_enabled:
@@ -479,24 +509,29 @@ def generate_product_cost_log(product_or_id):
                 )
             running_stock = max(0.0, running_stock - qty)
             if wac_enabled and round(running_purchase_price, 2) != round(cost_before, 2) and running_stock > 0:
+                prefix = msg(lang, 'ক্রয় ফেরত সমন্বয়', 'Purchase Return Adjustment')
                 formula = (
-                    f"ক্রয় ফেরত সমন্বয়: (({round(stock_before, 2)} × ৳{round(cost_before, 2)}) - "
+                    f"{prefix}: (({round(stock_before, 2)} × ৳{round(cost_before, 2)}) - "
                     f"({round(qty, 2)} × ৳{round(unit_price, 2)})) ÷ "
                     f"{round(running_stock, 2)} = ৳{round(running_purchase_price, 2)}"
                 )
             else:
-                formula = f"ক্রয় ফেরত: -{round(qty, 2)} {product.unit} (ক্রয়মূল্য ৳{round(running_purchase_price, 2)})"
+                formula = msg(
+                    lang,
+                    f"ক্রয় ফেরত: -{round(qty, 2)} {product.unit} (ক্রয়মূল্য ৳{round(running_purchase_price, 2)})",
+                    f"Purchase Return: -{round(qty, 2)} {product.unit} (Cost ৳{round(running_purchase_price, 2)})",
+                )
 
         party_name = tx.party_name or (tx.party.name if tx.party else '')
 
         type_labels = {
-            'purchase': 'ক্রয় (Purchase)',
-            'sale': 'বিক্রয় (Sale)',
-            'sale_return': 'বিক্রয় ফেরত (Sale Return)',
-            'purchase_return': 'ক্রয় ফেরত (Purchase Return)',
-            'payment_in': 'পেমেন্ট গ্রহণ',
-            'payment_out': 'পেমেন্ট প্রদান',
-            'loan_in': 'লোন গ্রহণ'
+            'purchase': msg(lang, 'ক্রয় (Purchase)', 'Purchase'),
+            'sale': msg(lang, 'বিক্রয় (Sale)', 'Sale'),
+            'sale_return': msg(lang, 'বিক্রয় ফেরত (Sale Return)', 'Sale Return'),
+            'purchase_return': msg(lang, 'ক্রয় ফেরত (Purchase Return)', 'Purchase Return'),
+            'payment_in': msg(lang, 'পেমেন্ট গ্রহণ', 'Payment Received'),
+            'payment_out': msg(lang, 'পেমেন্ট প্রদান', 'Payment Made'),
+            'loan_in': msg(lang, 'লোন গ্রহণ', 'Loan Received'),
         }
 
         # Check if transaction was edited/updated after its creation
@@ -515,7 +550,11 @@ def generate_product_cost_log(product_or_id):
                 subsequent_items = items_list[idx + 1:]
                 subsequent_purchases_count = sum(1 for it in subsequent_items if it.transaction and it.transaction.transaction_type == 'purchase')
                 subsequent_total_count = len(subsequent_items)
-                recalc_reason = "চালানটিতে পণ্য বা পরিমাণ সংশোধন করায় পূর্ববর্তী স্টক পরিবর্তিত হয়েছিল।"
+                recalc_reason = msg(
+                    lang,
+                    "চালানটিতে পণ্য বা পরিমাণ সংশোধন করায় পূর্ববর্তী স্টক পরিবর্তিত হয়েছিল।",
+                    "Items or quantities were edited in this invoice, recalculating prior stock & cost.",
+                )
 
         logs.append({
             'transaction_id': tx.id,
