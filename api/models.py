@@ -82,6 +82,7 @@ class ShopSettings(models.Model):
         blank=True,
         default='প্রিয় {customer_name}, {shop_name}-এ আপনার ইনভয়েস #{invoice_no} তৈরি হয়েছে। পণ্য: {items}। বিল: {total} টাকা, জমা: {paid} টাকা, বাকি: {due} টাকা, মোট বাকি: {total_due} টাকা। ধন্যবাদ!'
     )
+    email_invoice_enabled = models.BooleanField(default=True)
     weighted_average_cost_enabled = models.BooleanField(default=True)
     default_language = models.CharField(
         max_length=10,

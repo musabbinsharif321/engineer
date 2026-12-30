@@ -145,6 +145,42 @@ class ShopSettingsViewSet(TenantScopedMixin, viewsets.ModelViewSet):
             return Response({'success': True, 'detail': msg(lang, 'টেস্ট SMS পাঠানো হয়েছে।', 'Test SMS sent successfully.'), 'gateway_response': info})
         return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
 
+    @action(detail=False, methods=['post'], url_path='test-email')
+    def test_email(self, request):
+        from .invoice_email_utils import send_test_invoice_email
+        lang = get_request_lang(request)
+        role = get_user_role(request.user)
+        if role not in ['admin', 'developer']:
+            return Response(
+                {'detail': msg(lang, 'শুধুমাত্র অ্যাডমিন বা ডেভেলপার টেস্ট ইমেইল পাঠাতে পারবেন।', 'Only Admin or Developer can send a test email.')},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        to_email = (request.data.get('email') or '').strip()
+        shop = get_request_shop(request)
+        settings_obj = (
+            ShopSettings.objects.filter(shop=shop).first()
+            if shop is not None
+            else ShopSettings.objects.first()
+        ) or ShopSettings.objects.create(shop=shop)
+        ok, info = send_test_invoice_email(settings_obj, to_email, lang=lang)
+        if ok and info == 'console':
+            return Response(
+                {
+                    'success': False,
+                    'provider': 'console',
+                    'detail': msg(
+                        lang,
+                        'সার্ভারে ইমেইল প্রোভাইডার সেট করা নেই! backend/.env ফাইলে BREVO_API_KEY অথবা Gmail SMTP (EMAIL_HOST_USER ও EMAIL_HOST_PASSWORD) যোগ করে সার্ভার রিস্টার্ট করুন।',
+                        'No email provider is configured on the server! Add BREVO_API_KEY or Gmail SMTP (EMAIL_HOST_USER & EMAIL_HOST_PASSWORD) in backend/.env and restart the server.',
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if ok:
+            return Response({'success': True, 'detail': msg(lang, 'টেস্ট ইনভয়েস ইমেইল পাঠানো হয়েছে।', 'Test invoice email sent successfully.'), 'provider': info})
+        return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
+
 class PartyViewSet(TenantScopedMixin, viewsets.ModelViewSet):
     queryset = Party.objects.prefetch_related('sites').order_by('-created_at')
     serializer_class = PartySerializer
@@ -1077,7 +1113,73 @@ class TransactionViewSet(TenantScopedMixin, viewsets.ModelViewSet):
         shop = get_request_shop(self.request)
         instance = serializer.save(shop=shop)
         from .sms_utils import send_invoice_sms_async
+        from .invoice_email_utils import send_invoice_email_async
         send_invoice_sms_async(instance)
+        # If the frontend will immediately attach the exact printable InvoiceMemo PDF via send-email,
+        # defer the backend-only HTML email to avoid sending a duplicate email without PDF.
+        if not bool(self.request.data.get('defer_email')):
+            send_invoice_email_async(instance)
+
+    @action(detail=True, methods=['post'], url_path='send-email')
+    def send_email(self, request, pk=None):
+        import base64
+        from .invoice_email_utils import send_invoice_email_sync
+        lang = get_request_lang(request)
+        instance = self.get_object()
+        target_email = (request.data.get('email') or (instance.party.email if instance.party else '') or '').strip()
+        if not target_email:
+            return Response(
+                {'success': False, 'detail': msg(lang, 'গ্রাহকের ইমেইল ঠিকানা পাওয়া যায়নি। ইমেইল দিন অথবা কাস্টমার প্রোফাইলে ইমেইল সেভ করুন।', 'Customer email address not found. Enter an email or save one on the customer profile.')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pdf_bytes = None
+        pdf_filename = (request.data.get('pdf_filename') or f'Invoice_{instance.invoice_no or instance.id}.pdf').strip()
+        raw_b64 = request.data.get('pdf_base64')
+        if isinstance(raw_b64, str) and raw_b64.strip():
+            try:
+                cleaned_b64 = raw_b64.split(',', 1)[1] if ',' in raw_b64 else raw_b64
+                decoded = base64.b64decode(cleaned_b64.strip())
+                # Cap attachment size at 10 MB for safety
+                if 0 < len(decoded) <= 10 * 1024 * 1024:
+                    pdf_bytes = decoded
+            except Exception:
+                pdf_bytes = None
+
+        settings_obj = (
+            ShopSettings.objects.filter(shop=instance.shop).first()
+            if getattr(instance, 'shop_id', None)
+            else ShopSettings.objects.first()
+        ) or ShopSettings.objects.create(shop=instance.shop)
+        ok, info = send_invoice_email_sync(
+            settings_obj,
+            instance,
+            target_email,
+            lang=lang,
+            pdf_bytes=pdf_bytes,
+            pdf_filename=pdf_filename,
+        )
+        if ok and info == 'console':
+            return Response(
+                {
+                    'success': False,
+                    'provider': 'console',
+                    'detail': msg(
+                        lang,
+                        'সার্ভারে ইমেইল প্রোভাইডার সেট করা নেই! backend/.env-এ BREVO_API_KEY অথবা Gmail SMTP (EMAIL_HOST_USER ও EMAIL_HOST_PASSWORD) যোগ করে ব্যাকএন্ড রিস্টার্ট করুন।',
+                        'No email provider is configured on the server! Add BREVO_API_KEY or Gmail SMTP (EMAIL_HOST_USER & EMAIL_HOST_PASSWORD) in backend/.env and restart the backend.',
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if ok:
+            return Response({
+                'success': True,
+                'detail': msg(lang, f'{target_email}-এ PDF ইনভয়েস ইমেইল পাঠানো হয়েছে।', f'PDF invoice email sent to {target_email}.'),
+                'provider': info,
+                'has_pdf': bool(pdf_bytes),
+            })
+        return Response({'success': False, 'detail': info}, status=status.HTTP_400_BAD_REQUEST)
 
     def perform_destroy(self, instance):
         from .serializers import recalculate_party_balances, recalculate_product_stock_and_cost

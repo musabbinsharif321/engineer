@@ -234,9 +234,10 @@ def send_invoice_sms_async(transaction) -> None:
         message = format_invoice_sms(settings, transaction, lang=lang)
 
         def _worker():
-            send_sms_via_gateway(settings, normalized, message, lang=lang)
+            ok, info = send_sms_via_gateway(settings, normalized, message, lang=lang)
+            if not ok:
+                print(f'[SMS ERROR] invoice={transaction.invoice_no} phone={normalized} detail={info}')
 
         threading.Thread(target=_worker, daemon=True).start()
-    except Exception:
-        # Never block transaction creation if SMS fails
-        pass
+    except Exception as exc:
+        print(f'[SMS EXCEPTION] {exc}')
